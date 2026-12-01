@@ -1,4 +1,6 @@
-import { dirname, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { dirname, relative, sep } from "node:path";
+import type { AgentChangeReport } from "@asterism-app/builtin-api/contracts";
 import { formatPatch, structuredPatch } from "diff";
 import type { CallResult } from "@asterism-app/sdk/runtime";
 import type { Receipt } from "./contract.ts";
@@ -6,12 +8,17 @@ import { openRoot, readSnapshot, removeText, sameEntry, targetPath, validateText
 import { parsePatch, PatchError, quote, type Operation } from "./syntax.ts";
 import { updateText } from "./update.ts";
 
+type FileChange = Omit<AgentChangeReport, "type">;
+type PatchResult = CallResult<Receipt> & { changes?: FileChange[] };
+
 interface Planned {
   source: Target;
   destination?: Target;
   before: string | null;
   after: string | null;
   receipt: Receipt["files"][number];
+  change?: FileChange;
+  destinationChange?: FileChange;
   warnings: string[];
 }
 
@@ -28,6 +35,11 @@ function makeDiff(oldPath: string, newPath: string, before: string, after: strin
   const patch = structuredPatch(oldPath, newPath, before, after, undefined, undefined, { context: 3, maxEditLength: 4000, timeout: 50 });
   const diff = patch && formatPatch(patch);
   return diff && diff.length <= Math.min(24_000, budget) ? { diff, diffOmitted: false } : { diff: null, diffOmitted: true };
+}
+
+function endpoint(root: Root, target: Target, text: string | null): FileChange["before"] {
+  if (text === null) return null;
+  return { location: relative(root.path, target.path).split(sep).join("/"), digest: createHash("sha256").update(text, "utf8").digest("hex") };
 }
 
 async function prepare(root: Root, operations: Operation[], signal: AbortSignal) {
@@ -94,7 +106,17 @@ async function prepare(root: Root, operations: Operation[], signal: AbortSignal)
       const diff = makeDiff(before === null ? "/dev/null" : displayPath(op.path), after === null ? "/dev/null" : displayPath(destination?.input ?? op.path), before ?? "", after ?? "", diffBudget);
       diffBudget -= diff.diff?.length ?? 0;
       const receipt = { path: op.path, ...(destination ? { destination: destination.input } : {}), status, ...diff };
-      planned.push({ source, destination, before, after, receipt, warnings });
+      const step: Planned = { source, destination, before, after, receipt, warnings };
+      if (status !== "unchanged") {
+        const start = endpoint(root, source, before);
+        const end = endpoint(root, destination ?? source, after);
+        step.change = {
+          before: start, after: end,
+          patch: diff.diffOmitted ? { format: "unavailable" } : { format: "unified", text: diff.diff ?? "" },
+        };
+        if (destination) step.destinationChange = { before: null, after: end, patch: { format: "unavailable" } };
+      }
+      planned.push(step);
       state.set(source.path, destination ? null : after);
       if (destination) state.set(destination.path, after);
     } catch (error) {
@@ -106,7 +128,7 @@ async function prepare(root: Root, operations: Operation[], signal: AbortSignal)
   return { planned, initial, targets };
 }
 
-export async function applyPatch(rootPath: string, text: string, signal: AbortSignal): Promise<CallResult<Receipt>> {
+export async function applyPatch(rootPath: string, text: string, signal: AbortSignal): Promise<PatchResult> {
   let root: Root;
   let batch: Awaited<ReturnType<typeof prepare>>;
   try {
@@ -129,19 +151,20 @@ export async function applyPatch(rootPath: string, text: string, signal: AbortSi
   }
   const { planned, initial: live } = batch;
   const data: Receipt = { files: [], warnings: [], remaining: [] };
+  const changes: FileChange[] = [];
   let effects = false;
   const changed = () => { effects = true; };
   for (const [index, step] of planned.entries()) {
     const { source, destination, after } = step;
     const name = label(source.input, destination?.input);
-    let destinationPublished = false;
+    let published = false;
+    const committed = () => { changed(); published = true; };
     try {
       signal.throwIfAborted();
       const incoming = live.get(source.path)!;
       if (destination) {
         await verify(root, source, incoming, signal);
-        const created = await writeText(root, destination, null, after!, incoming!.stat.mode, signal, changed,
-          () => { changed(); destinationPublished = true; });
+        const created = await writeText(root, destination, null, after!, incoming!.stat.mode, signal, changed, committed);
         await removeText(root, source, incoming!, signal);
         live.set(destination.path, created);
         live.set(source.path, null);
@@ -152,20 +175,24 @@ export async function applyPatch(rootPath: string, text: string, signal: AbortSi
       } else if (step.before === after) {
         await verify(root, source, incoming, signal);
       } else {
-        live.set(source.path, await writeText(root, source, incoming, after, incoming?.stat.mode, signal, changed, changed));
+        live.set(source.path, await writeText(root, source, incoming, after, incoming?.stat.mode, signal, changed, committed));
       }
       data.files.push(step.receipt);
-      for (const warning of step.warnings) if (data.warnings.length < 32) data.warnings.push(`${quote(source.input, 160)}: ${warning}`);
     } catch (error) {
+      // A file can already be published even if staging cleanup or source removal fails.
+      const change = destination ? step.destinationChange : step.change;
+      if (published && change) changes.push(change);
       data.remaining = planned.slice(index).map(p => label(p.source.input, p.destination?.input));
       const reason = signal.aborted ? "cancelled" : details(error).message;
       const message = `Patch stopped at ${name}: ${reason}${reason.endsWith(".") ? "" : "."}`;
-      if (effects) return { kind: "partial", data, message: `${message}${destinationPublished ? " The move destination was written but the source was not removed." : ""} Check the incomplete operation before retrying; filesystem changes are not rolled back.` };
+      if (effects) return { kind: "partial", data, ...(changes.length && { changes }), message: `${message}${destination && published ? " The move destination was written but the source was not removed." : ""} Check the incomplete operation before retrying; filesystem changes are not rolled back.` };
       if (signal.aborted) return { kind: "cancelled", message: `${message} No changes were made.` };
       return { kind: "failed", data, error: { code: details(error).code, message: `${message} No changes were made.` } };
     }
+    if (step.change) changes.push(step.change);
+    for (const warning of step.warnings) if (data.warnings.length < 32) data.warnings.push(`${quote(source.input, 160)}: ${warning}`);
   }
-  return { kind: "succeeded", data };
+  return { kind: "succeeded", data, ...(changes.length && { changes }) };
 }
 
 export function summarize(data: Receipt): string {

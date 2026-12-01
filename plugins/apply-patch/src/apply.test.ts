@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -64,10 +65,40 @@ test("files are applied in order; receipt represents persisted changes without s
   assert.deepEqual(result.data.files.map(file => file.status), ["added", "updated", "moved", "deleted"]);
   assert.match(result.data.files[1]!.diff!, /-old\n\+new/);
   assert.doesNotMatch(summarize(result.data), /-old|\+new/);
+  const reports = result.changes ?? [];
+  assert.deepEqual(reports.map(({ before, after }) => [before?.location ?? null, after?.location ?? null]), [
+    [null, "new/a"], ["new/a", "new/a"], ["new/a", "dir/b"], ["obsolete", null],
+  ]);
+  assert.equal(reports[0]!.after!.digest, reports[1]!.before!.digest);
+  assert.equal(reports[1]!.after!.digest, reports[2]!.after!.digest);
+  assert.deepEqual(reports[2]!.patch, { format: "unified", text: "" });
   assert.equal(await readFile(join(root, "dir/b"), "utf8"), "new\n");
   await assert.rejects(lstat(join(root, "new/a")), { code: "ENOENT" });
   await assert.rejects(lstat(join(root, "obsolete")), { code: "ENOENT" });
   assert.deepEqual(await readdir(join(root, "dir")), ["b"]);
+});
+
+test("a move interrupted after publication reports the new file without claiming that the source was removed", async t => {
+  const { root } = await sandbox(t);
+  await writeFile(join(root, "source"), "keep me\n");
+  const controller = new AbortController();
+  const throwIfAborted = controller.signal.throwIfAborted.bind(controller.signal);
+  t.mock.method(controller.signal, "throwIfAborted", () => {
+    if (existsSync(join(root, "destination"))) controller.abort();
+    throwIfAborted();
+  });
+  const result = await applyPatch(root, patch(
+    "*** Add File: first", "+done",
+    "*** Update File: source", "*** Move to: destination", "@@", " keep me",
+    "*** Add File: last", "+not done",
+  ), controller.signal);
+  assert.equal(result.kind, "partial");
+  assert.deepEqual(result.changes?.map(({ before, after }) => [before?.location ?? null, after?.location ?? null]), [
+    [null, "first"], [null, "destination"],
+  ]);
+  assert.equal(await readFile(join(root, "source"), "utf8"), "keep me\n");
+  assert.equal(await readFile(join(root, "destination"), "utf8"), "keep me\n");
+  assert.equal(existsSync(join(root, "last")), false);
 });
 
 test("a later invalid operation leaves files and directories untouched", async t => {
@@ -103,7 +134,9 @@ test("rejects outside directory symlinks and leaf aliases, but resolves in-root 
   const same = await applyPatch(root, patch("*** Update File: alias/a", "*** Move to: real/a", "@@", " old"), signal());
   assert.equal(same.kind, "rejected");
   assert.equal(same.error.code, "same_file");
-  assert.equal((await applyPatch(root, patch("*** Update File: alias/a", "@@", "-old", "+changed"), signal())).kind, "succeeded");
+  const result = await applyPatch(root, patch("*** Update File: alias/a", "@@", "-old", "+changed"), signal());
+  assert.equal(result.kind, "succeeded");
+  assert.deepEqual(result.changes?.map(change => change.after?.location), ["real/a"]);
   assert.equal(await readFile(join(root, "real/a"), "utf8"), "changed\n");
 });
 

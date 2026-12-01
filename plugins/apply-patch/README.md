@@ -20,6 +20,8 @@ Build the plugin as described in the [workspace README](../../README.md), add th
 
 The Agent should see an `ADDED` and an `UPDATED` receipt in that order. While the model writes a patch, the tool body lists each file with its hunks and follows the end of the draft; the hunks have no line numbers because a patch carries no file positions. The settled call shows a file diff icon instead of the generic wrench. Its body lists the same files with the diffs actually written, with line numbers, and the header shows the first path and the total `+added −removed`. A rejected patch keeps its intended hunks below the failure block. `greeting.txt` should contain `Hello there` followed by a newline. Re-run the same patch: it should reject the occupied Add target without changing `greeting.txt`.
 
+After the turn settles, its **Changes** summary should show one new file, `greeting.txt`, with the net change from both operations. The summary is saved with the turn and does not depend on Git status.
+
 ## Patch contract
 
 - Send raw text between `*** Begin Patch` and `*** End Patch`. Use `*** Add File: path`, `*** Delete File: path`, or `*** Update File: path`. An Update can put `*** Move to: destination` immediately after its header. Paths are unquoted and relative to the linked Directory.
@@ -33,3 +35,5 @@ The Agent should see an `ADDED` and an `UPDATED` receipt in that order. While th
 Preflight validates the whole patch before any filesystem changes. Add and Move do not replace existing destinations; Move to the same file is an error. New parent directories can be created, but converting a path between a file and a directory in one patch is unsupported. Paths must stay within the linked Directory even after resolving symlinks. File symlinks and non-regular files are rejected. The tool operates on UTF-8 text, up to 8 MiB per file, with bounded patch, matching, and diff work.
 
 Each write rechecks the path and expected contents before committing. Existing files are replaced from a staging file; newly created files are published without overwriting competing destinations. These checks are not an OS sandbox or a guarantee against concurrent filesystem changes. A write or cancellation after changes begin can leave partial effects. The result says where execution stopped and lists incomplete operations; it does not roll back completed writes. Read the affected files before retrying a partial patch.
+
+The Agent's **Changes** summary includes only confirmed file changes, including those from a partial result. If a move writes its destination but cannot remove the source, the summary records the destination as a new file, not as a completed move.
