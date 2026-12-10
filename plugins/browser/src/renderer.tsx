@@ -1,4 +1,3 @@
-import "./styles.css";
 import { useEffect, useId, useState } from "react";
 import { BookOpen, Clock, Code, Compass, Eye, Globe, MousePointerClick, Network, Terminal } from "lucide-react";
 import {
@@ -21,6 +20,7 @@ import {
   ToolHeader,
   ToolResourceSubject,
   ToolScrollArea,
+  cn,
 } from "@asterism-app/sdk/ui";
 import type { z } from "zod";
 import {
@@ -38,6 +38,7 @@ import {
 import { BrowserCard, BrowserConsolePanel, BrowserHeader, BrowserNetworkPanel } from "./BrowserCard.tsx";
 import { BrowserSettingsPage } from "./BrowserSettings.tsx";
 import { messages } from "./messages.ts";
+import styles from "./browser.module.css";
 
 function BrowserCreation({
   initialInput,
@@ -103,15 +104,15 @@ function ReadBody({ result }: ToolRenderProps<z.infer<typeof BrowserRead.schema>
   const data = result?.data;
   if (!data) return null;
   return (
-    <div className="flex flex-col gap-2">
-      <div className="type-caption flex flex-wrap gap-3">
+    <div className={styles.toolStack}>
+      <div className={cn("type-caption", styles.toolMeta)}>
         <span>{data.source}</span>
         <span className="type-code">{data.url}</span>
-        <span className="tabular-nums">{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
-        {data.totalCount !== undefined && <span className="tabular-nums">{data.totalCount} entries</span>}
+        <span className={styles.tabular}>{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
+        {data.totalCount !== undefined && <span className={styles.tabular}>{data.totalCount} entries</span>}
       </div>
       <ToolScrollArea label="Page content">
-        <pre className="type-code m-0 whitespace-pre-wrap break-words text-xs">{data.content || "(empty)"}</pre>
+        <pre className={cn("type-code", styles.toolPre)}>{data.content || "(empty)"}</pre>
       </ToolScrollArea>
     </div>
   );
@@ -146,26 +147,26 @@ function SeeBody({ result }: ToolRenderProps<z.infer<typeof BrowserSee.schema>>)
 
   if (!data) return null;
   return (
-    <div className="flex flex-col gap-2">
-      <div className="overflow-hidden rounded-md border bg-card-shell">
+    <div className={styles.toolStack}>
+      <div className={styles.screenshotFrame}>
         {blobUrl ? (
           <img
             src={blobUrl}
             alt={`Browser ${data.viewport.width}×${data.viewport.height}`}
-            className="block h-auto w-full"
+            className={styles.screenshotImage}
             onError={() => setFailed(true)}
           />
         ) : (
           <EmptyState
-            className="py-6"
+            className={styles.screenshotEmpty}
             icon={<Eye />}
             label={failed ? i18n.formatMessage(messages["tool.imageUnavailable"]) : "…"}
           />
         )}
       </div>
-      <div className="type-caption flex flex-wrap gap-3">
+      <div className={cn("type-caption", styles.toolMeta)}>
         <span className="type-code">{data.url}</span>
-        <span className="tabular-nums">{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
+        <span className={styles.tabular}>{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
         {data.target && <span className="type-code">{data.target}</span>}
       </div>
     </div>
@@ -176,11 +177,11 @@ function NavigateBody({ result }: ToolRenderProps<z.infer<typeof BrowserNavigate
   const data = result?.data;
   if (!data) return null;
   return (
-    <div className="type-caption flex flex-wrap gap-3">
+    <div className={cn("type-caption", styles.toolMeta)}>
       <span>{data.action}</span>
       <span className="type-code">{data.url}</span>
-      {data.status !== null && <span className="tabular-nums">HTTP {data.status}</span>}
-      <span className="tabular-nums">{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
+      {data.status !== null && <span className={styles.tabular}>HTTP {data.status}</span>}
+      <span className={styles.tabular}>{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
       {data.colorScheme !== "no-preference" && <span>{data.colorScheme}</span>}
     </div>
   );
@@ -190,14 +191,14 @@ function ActBody({ result }: ToolRenderProps<z.infer<typeof BrowserAct.schema>>)
   const data = result?.data;
   if (!data) return null;
   return (
-    <div className="flex flex-col gap-2">
-      <div className="type-caption flex flex-wrap gap-3">
+    <div className={styles.toolStack}>
+      <div className={cn("type-caption", styles.toolMeta)}>
         <span>{data.action}</span>
         <span className="type-code">{data.url}</span>
         {data.dialog && <span>Dialog: {data.dialog}</span>}
       </div>
       {(data.newConsoleErrors.length > 0 || data.newNetworkErrors.length > 0) && (
-        <pre className="type-code m-0 whitespace-pre-wrap break-words text-xs text-destructive">
+        <pre className={cn("type-code", styles.toolPreError)}>
           {[...data.newConsoleErrors, ...data.newNetworkErrors].join("\n")}
         </pre>
       )}
@@ -209,9 +210,9 @@ function WaitBody({ result }: ToolRenderProps<z.infer<typeof BrowserWait.schema>
   const data = result?.data;
   if (!data) return null;
   return (
-    <div className="type-caption flex flex-wrap gap-3">
+    <div className={cn("type-caption", styles.toolMeta)}>
       <span>{data.matched}</span>
-      <span className="tabular-nums">{(data.elapsedMs / 1000).toFixed(1)}s</span>
+      <span className={styles.tabular}>{(data.elapsedMs / 1000).toFixed(1)}s</span>
       <span className="type-code">{data.url}</span>
     </div>
   );
@@ -222,7 +223,7 @@ function EvalBody({ result }: ToolRenderProps<z.infer<typeof BrowserEval.schema>
   if (!data) return null;
   return (
     <ToolScrollArea label="Script output">
-      <pre className="type-code m-0 whitespace-pre-wrap break-words text-xs">{data.value}</pre>
+      <pre className={cn("type-code", styles.toolPre)}>{data.value}</pre>
     </ToolScrollArea>
   );
 }

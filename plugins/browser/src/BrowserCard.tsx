@@ -84,6 +84,7 @@ import { PREFERRED_VIDEO_CODECS } from "./driver.ts";
 import { messages, namespace } from "./messages.ts";
 import { useBrowserLink, type BrowserFrame, type BrowserVideoChunk } from "./browser-link.ts";
 import { computeCanvasFit, mapClientToLogical, resolveViewportSelectionKey } from "./viewport-layout.ts";
+import styles from "./browser.module.css";
 
 const STATE_TONES: Record<BrowserState, CardStatusTone> = {
   inactive: "neutral",
@@ -185,7 +186,7 @@ export function BrowserHeader({ data }: { data: BrowserResourceState }) {
         tone: STATE_TONES[status.state],
         label: i18n.formatMessage(messages[`state.${status.state}`]),
       }}
-      summary={<bdi className="font-mono">{summaryText}</bdi>}
+      summary={<bdi className={styles.mono}>{summaryText}</bdi>}
       actions={
         <>
           <IconButton
@@ -828,8 +829,8 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       : i18n.formatMessage(messages["card.colorSchemeAuto"]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-card text-foreground">
-      <div className="nodrag nopan flex shrink-0 items-center gap-1 border-b bg-card-shell px-2 py-1.5" onKeyDown={e => e.stopPropagation()}>
+    <div className={styles.cardRoot}>
+      <div className={cn("nodrag nopan", styles.toolbar)} onKeyDown={e => e.stopPropagation()}>
         <IconButton
           size="icon-xs"
           disabled={!isAlive || !status.canGoBack}
@@ -862,9 +863,9 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
           {status.state === "navigating" ? <Square /> : <RotateCw />}
         </IconButton>
 
-        <form className="flex min-w-0 flex-1" onSubmit={handleUrlSubmit}>
+        <form className={styles.urlForm} onSubmit={handleUrlSubmit}>
           <Input
-            className="h-7 bg-background px-2 font-mono text-xs md:text-xs"
+            className={styles.urlInput}
             value={urlDraft}
             spellCheck={false}
             placeholder={i18n.formatMessage(messages["card.urlPlaceholder"])}
@@ -878,14 +879,14 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
           <SelectTrigger
             size="sm"
             aria-label={i18n.formatMessage(messages["card.viewportLabel"])}
-            className="h-7 w-auto shrink-0 gap-1 bg-background px-2 py-0 text-xs data-[size=sm]:h-7"
+            className={styles.viewportTrigger}
           >
             {viewportKey === "mobile" ? (
-              <Smartphone className="size-3.5 shrink-0" />
+              <Smartphone size={14} className={styles.viewportIcon} />
             ) : viewportKey === "tablet" ? (
-              <Tablet className="size-3.5 shrink-0" />
+              <Tablet size={14} className={styles.viewportIcon} />
             ) : (
-              <Monitor className="size-3.5 shrink-0" />
+              <Monitor size={14} className={styles.viewportIcon} />
             )}
             <SelectValue />
           </SelectTrigger>
@@ -918,22 +919,23 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       <div
         ref={stageRef}
         className={cn(
-          "nodrag nopan relative min-h-0 flex-1 overflow-hidden outline-none select-none",
-          status.viewportMode === "fixed" ? "bg-muted/60" : "bg-white",
+          "nodrag nopan",
+          styles.stage,
+          status.viewportMode === "fixed" && styles.stageFixed,
         )}
         tabIndex={0}
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
       >
         {status.state === "navigating" && (
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 overflow-hidden bg-primary/15">
-            <div className="h-full w-1/2 animate-pulse bg-primary" />
+          <div className={styles.navProgressTrack}>
+            <div className={styles.navProgressBar} />
           </div>
         )}
 
         <input
           ref={imeRef}
-          className="pointer-events-none absolute opacity-0"
+          className={styles.imeProxy}
           style={{
             left: ime.active ? Math.round(canvasFit.offsetX + ime.x * canvasFit.scale) : 0,
             top: ime.active ? Math.round(canvasFit.offsetY + ime.y * canvasFit.scale) : 0,
@@ -956,8 +958,8 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         <canvas
           ref={canvasRef}
           className={cn(
-            "absolute block bg-white",
-            status.viewportMode === "fixed" && "rounded-xs shadow-sm ring-1 ring-border",
+            styles.canvas,
+            status.viewportMode === "fixed" && styles.canvasFixed,
           )}
           style={{
             left: status.viewportMode === "fixed" ? canvasFit.offsetX : 0,
@@ -975,18 +977,18 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         />
 
         {status.viewportMode === "fixed" && isAlive && (
-          <div className="pointer-events-none absolute right-2 bottom-2 z-10 rounded bg-background/85 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums ring-1 ring-border backdrop-blur-xs">
+          <div className={styles.viewportBadge}>
             {status.viewport.width}×{status.viewport.height} · {Math.round(canvasFit.scale * 100)}%
           </div>
         )}
 
         {(status.state === "inactive" || status.state === "starting" || status.state === "error") && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-card-shell p-5">
+          <div className={styles.stageOverlay}>
             <EmptyState
               icon={<Globe />}
               label={
-                <span className="flex flex-col gap-1">
-                  <span className="font-mono text-xs text-foreground break-all">{status.url || data.url}</span>
+                <span className={styles.overlayLabelStack}>
+                  <span className={styles.overlayUrl}>{status.url || data.url}</span>
                   <span>
                     {status.state === "starting"
                       ? i18n.formatMessage(messages["card.starting"])
@@ -997,7 +999,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
                 </span>
               }
               action={
-                <div className="flex flex-wrap items-center justify-center gap-2">
+                <div className={styles.overlayActions}>
                   <StatefulButton
                     type="button"
                     size="sm"
@@ -1027,8 +1029,8 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       </div>
 
       {showDialogBanner && status.lastDialog && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-t bg-muted/50 px-3 py-1.5 text-xs">
-          <span className="min-w-0 truncate font-mono">
+        <div className={styles.dialogBanner}>
+          <span className={styles.dialogBannerText}>
             {i18n.formatMessage(messages["card.dialogNotice"], { dialog: status.lastDialog })}
           </span>
           <IconButton
@@ -1042,8 +1044,8 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       )}
 
       {errorText && (
-        <Alert variant="destructive" className="shrink-0 rounded-none border-0 border-t px-3 py-2 text-xs">
-          <AlertDescription className="text-xs break-words">{errorText}</AlertDescription>
+        <Alert variant="destructive" className={styles.errorAlert}>
+          <AlertDescription className={styles.errorAlertText}>{errorText}</AlertDescription>
         </Alert>
       )}
     </div>
@@ -1094,9 +1096,9 @@ export function BrowserConsolePanel({ data }: { data: BrowserResourceState }) {
   const isAlive = status.state === "ready" || status.state === "navigating";
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-card text-foreground">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5">
-        <div className="flex items-center gap-1">
+    <div className={styles.panelRoot}>
+      <div className={styles.panelHeader}>
+        <div className={styles.filterGroup}>
           {(["all", "errors", "warnings"] as const).map(kind => (
             <Button
               key={kind}
@@ -1113,14 +1115,14 @@ export function BrowserConsolePanel({ data }: { data: BrowserResourceState }) {
                     : messages["panel.filterWarnings"],
               )}
               {kind === "errors" && status.errorCount > 0 && (
-                <span className="ml-1 tabular-nums text-destructive">({status.errorCount})</span>
+                <span className={styles.errorCount}>({status.errorCount})</span>
               )}
             </Button>
           ))}
         </div>
-        <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
+        <div className={styles.panelTools}>
           <Input
-            className="h-6 max-w-40 bg-background px-2 font-mono text-xs md:text-xs"
+            className={styles.panelSearch}
             value={query}
             placeholder={i18n.formatMessage(messages["panel.searchPlaceholder"])}
             onChange={e => setQuery(e.target.value)}
@@ -1137,12 +1139,12 @@ export function BrowserConsolePanel({ data }: { data: BrowserResourceState }) {
       </div>
 
       {consoleEntries.length === 0 ? (
-        <EmptyState className="flex-1 p-4" icon={<Terminal />} label={i18n.formatMessage(messages["panel.emptyConsole"])} />
+        <EmptyState className={styles.panelEmpty} icon={<Terminal />} label={i18n.formatMessage(messages["panel.emptyConsole"])} />
       ) : filtered.length === 0 ? (
-        <EmptyState className="flex-1 p-4" icon={<Terminal />} label={i18n.formatMessage(messages["panel.noMatches"])} />
+        <EmptyState className={styles.panelEmpty} icon={<Terminal />} label={i18n.formatMessage(messages["panel.noMatches"])} />
       ) : (
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="divide-y font-mono text-xs">
+        <ScrollArea className={styles.panelScroll}>
+          <div className={styles.logList}>
             {filtered.map(entry => {
               const isErr = entry.level === "error" || entry.level === "pageerror";
               const isWarn = entry.level === "warning";
@@ -1151,27 +1153,27 @@ export function BrowserConsolePanel({ data }: { data: BrowserResourceState }) {
                 <div
                   key={entry.id}
                   className={cn(
-                    "group flex items-start gap-2 px-3 py-1.5 break-words",
-                    isErr && "bg-destructive-surface text-destructive",
-                    isWarn && "text-warning",
+                    styles.consoleRow,
+                    isErr && styles.rowError,
+                    isWarn && styles.rowWarning,
                   )}
                 >
-                  <span className="type-caption shrink-0 tabular-nums">{time}</span>
+                  <span className={cn("type-caption", styles.shrinkTabular)}>{time}</span>
                   <Badge
                     variant={isErr ? "destructive" : isWarn ? "warning" : "secondary"}
-                    className="mt-0.5 shrink-0 px-1.5 py-0 text-[10px] uppercase"
+                    className={styles.levelBadge}
                   >
                     {entry.level}
                   </Badge>
-                  <div className="min-w-0 flex-1">
-                    <div className="whitespace-pre-wrap break-words">{entry.text}</div>
+                  <div className={styles.consoleMessage}>
+                    <div className={styles.consoleText}>{entry.text}</div>
                     {entry.location && (
-                      <div className="type-caption mt-0.5 truncate">{entry.location}</div>
+                      <div className={cn("type-caption", styles.consoleLocation)}>{entry.location}</div>
                     )}
                   </div>
                   <IconButton
                     size="icon-xs"
-                    className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+                    className={styles.copyButton}
                     label={i18n.formatMessage(messages["panel.copy"])}
                     onClick={() => { void navigator.clipboard?.writeText(entry.text).catch(() => {}); }}
                   >
@@ -1184,10 +1186,10 @@ export function BrowserConsolePanel({ data }: { data: BrowserResourceState }) {
         </ScrollArea>
       )}
 
-      <form className="flex shrink-0 items-center gap-1.5 border-t bg-card-shell px-2.5 py-1.5" onSubmit={handleEval}>
-        <span className="font-mono text-xs text-muted-foreground">&gt;</span>
+      <form className={styles.evalForm} onSubmit={handleEval}>
+        <span className={styles.evalPrompt}>&gt;</span>
         <Input
-          className="h-7 bg-background px-2 font-mono text-xs md:text-xs"
+          className={styles.urlInput}
           value={expr}
           spellCheck={false}
           disabled={!isAlive || running}
@@ -1246,9 +1248,9 @@ export function BrowserNetworkPanel({ data }: { data: BrowserResourceState }) {
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-card text-foreground">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5">
-        <div className="flex items-center gap-1">
+    <div className={styles.panelRoot}>
+      <div className={styles.panelHeader}>
+        <div className={styles.filterGroup}>
           {(["all", "fetch", "errors"] as const).map(kind => (
             <Button
               key={kind}
@@ -1265,14 +1267,14 @@ export function BrowserNetworkPanel({ data }: { data: BrowserResourceState }) {
                     : messages["panel.filterErrors"],
               )}
               {kind === "errors" && status.networkErrorCount > 0 && (
-                <span className="ml-1 tabular-nums text-destructive">({status.networkErrorCount})</span>
+                <span className={styles.errorCount}>({status.networkErrorCount})</span>
               )}
             </Button>
           ))}
         </div>
-        <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
+        <div className={styles.panelTools}>
           <Input
-            className="h-6 max-w-40 bg-background px-2 font-mono text-xs md:text-xs"
+            className={styles.panelSearch}
             value={query}
             placeholder={i18n.formatMessage(messages["panel.searchPlaceholder"])}
             onChange={e => setQuery(e.target.value)}
@@ -1293,12 +1295,12 @@ export function BrowserNetworkPanel({ data }: { data: BrowserResourceState }) {
       </div>
 
       {networkEntries.length === 0 ? (
-        <EmptyState className="flex-1 p-4" icon={<Network />} label={i18n.formatMessage(messages["panel.emptyNetwork"])} />
+        <EmptyState className={styles.panelEmpty} icon={<Network />} label={i18n.formatMessage(messages["panel.emptyNetwork"])} />
       ) : filtered.length === 0 ? (
-        <EmptyState className="flex-1 p-4" icon={<Network />} label={i18n.formatMessage(messages["panel.noMatches"])} />
+        <EmptyState className={styles.panelEmpty} icon={<Network />} label={i18n.formatMessage(messages["panel.noMatches"])} />
       ) : (
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="divide-y font-mono text-xs">
+        <ScrollArea className={styles.panelScroll}>
+          <div className={styles.logList}>
             {filtered.map(entry => {
               const aborted = entry.error === "net::ERR_ABORTED";
               const failed = (!aborted && entry.error !== null) || (entry.status !== null && entry.status >= 400);
@@ -1309,33 +1311,33 @@ export function BrowserNetworkPanel({ data }: { data: BrowserResourceState }) {
                   <button
                     type="button"
                     className={cn(
-                      "flex w-full items-baseline gap-2 px-3 py-1.5 text-left transition-colors hover:bg-accent/50",
-                      failed && "bg-destructive-surface text-destructive",
+                      styles.networkRowButton,
+                      failed && styles.networkRowButtonError,
                     )}
                     onClick={() => { void toggleSelect(entry.id); }}
                   >
-                    {expanded ? <ChevronDown className="mt-0.5 size-3 shrink-0 self-center" /> : <ChevronRight className="mt-0.5 size-3 shrink-0 self-center" />}
-                    <span className="type-caption shrink-0 tabular-nums">#{entry.id}</span>
+                    {expanded ? <ChevronDown size={12} className={styles.networkChevron} /> : <ChevronRight size={12} className={styles.networkChevron} />}
+                    <span className={cn("type-caption", styles.shrinkTabular)}>#{entry.id}</span>
                     <Badge
                       variant={failed ? "destructive" : "secondary"}
-                      className="shrink-0 px-1.5 py-0 text-[10px] tabular-nums"
+                      className={styles.methodBadge}
                     >
                       {entry.method} {badge}
                     </Badge>
-                    <span className="min-w-0 flex-1 break-all">
+                    <span className={styles.networkUrl}>
                       {entry.url}
-                      {entry.error && <span className="ml-1.5 opacity-80">({entry.error})</span>}
+                      {entry.error && <span className={styles.networkErrorNote}>({entry.error})</span>}
                     </span>
-                    <span className="type-caption shrink-0">{entry.resourceType}</span>
+                    <span className={cn("type-caption", styles.shrink)}>{entry.resourceType}</span>
                     {entry.durationMs !== null && (
-                      <span className="type-caption shrink-0 tabular-nums">{entry.durationMs}ms</span>
+                      <span className={cn("type-caption", styles.shrinkTabular)}>{entry.durationMs}ms</span>
                     )}
                   </button>
 
                   {expanded && (
-                    <div className="space-y-2 border-t bg-card-shell px-3 py-2 text-[11px]">
+                    <div className={styles.networkDetail}>
                       {loadingDetail ? (
-                        <div className="type-caption flex items-center gap-1.5">
+                        <div className={cn("type-caption", styles.detailLoading)}>
                           <Spinner />
                           <span>{i18n.formatMessage(messages["panel.loadingDetail"])}</span>
                         </div>
@@ -1379,9 +1381,9 @@ export function BrowserNetworkPanel({ data }: { data: BrowserResourceState }) {
 
 function DetailBlock({ title, content }: { title: string; content: string }) {
   return (
-    <div className="space-y-1">
-      <div className="type-caption font-sans font-medium">{title}</div>
-      <pre className="m-0 max-h-48 overflow-auto rounded border bg-background p-2 whitespace-pre-wrap break-all text-[11px]">
+    <div className={styles.detailBlock}>
+      <div className={cn("type-caption", styles.detailTitle)}>{title}</div>
+      <pre className={styles.detailPre}>
         {content}
       </pre>
     </div>

@@ -33,6 +33,7 @@ import {
   StatefulButton,
   StatusBadge,
   Switch,
+  cn,
 } from "@asterism-app/sdk/ui";
 import {
   BrowserSettingsConfig,
@@ -47,6 +48,7 @@ import {
 } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { formatBytes } from "./url.ts";
+import styles from "./browser.module.css";
 
 export function BrowserSettingsPage() {
   const i18n = useI18n();
@@ -153,12 +155,12 @@ export function BrowserSettingsPage() {
     : null;
 
   return (
-    <div className="flex flex-col gap-6 pb-6">
+    <div className={styles.settingsPage}>
       <SettingsSection
         title={i18n.formatMessage(messages["settings.engineTitle"])}
         hint={usingHost ? i18n.formatMessage(messages["settings.engineHostHint"]) : undefined}
         action={
-          <div className="flex items-center gap-2">
+          <div className={styles.inlineRow}>
             {downloading ? (
               <Button type="button" variant="outline" size="sm" onClick={handleCancelInstall}>
                 <X />
@@ -183,7 +185,7 @@ export function BrowserSettingsPage() {
           <SettingsRow
             label={
               engine ? (
-                <span className="flex flex-wrap items-center gap-2">
+                <span className={styles.wrapRow}>
                   <StatusBadge tone={downloading ? "progress" : engine.activeSource === "none" ? "warning" : "success"}>
                     {engine.activeSource === "host"
                       ? i18n.formatMessage(messages["settings.engineHostReady"])
@@ -193,12 +195,12 @@ export function BrowserSettingsPage() {
                   </StatusBadge>
                 </span>
               ) : (
-                <span className="type-caption flex items-center gap-2"><Spinner /></span>
+                <span className={cn("type-caption", styles.inlineRow)}><Spinner /></span>
               )
             }
             hint={
               engine && (
-                <span className="font-mono text-xs break-all">
+                <span className={styles.monoPath}>
                   {engine.activeSource === "none"
                     ? i18n.formatMessage(messages["settings.engineNone"])
                     : `${i18n.formatMessage(messages["settings.engineActiveSource"], { source: engine.activeSource })} (${engine.activePath})`}
@@ -211,9 +213,9 @@ export function BrowserSettingsPage() {
 
           {downloading && (
             <Item>
-              <ItemContent className="gap-2">
+              <ItemContent className={styles.progressContent}>
                 <Progress value={progressPct ?? 15} />
-                <p className="type-caption font-mono tabular-nums">
+                <p className={cn("type-caption", styles.progressText)}>
                   {engine?.install.message || i18n.formatMessage(messages["settings.downloading"])}
                   {progressPct !== null ? ` (${progressPct}%)` : ""}
                 </p>
@@ -223,7 +225,7 @@ export function BrowserSettingsPage() {
 
           <Item>
             <ItemContent>
-              <FieldGroup className="gap-4">
+              <FieldGroup className={styles.fieldGroup}>
                 <Field>
                   <FieldLabel htmlFor={`${id}-mirror`}>{i18n.formatMessage(messages["settings.mirror"])}</FieldLabel>
                   <Input
@@ -268,7 +270,7 @@ export function BrowserSettingsPage() {
         </SettingsGroup>
 
         {engine?.install.error && (
-          <Alert variant="destructive" className="mt-3">
+          <Alert variant="destructive" className={styles.sectionAlert}>
             <AlertDescription>{engine.install.error}</AlertDescription>
           </Alert>
         )}
@@ -282,11 +284,11 @@ export function BrowserSettingsPage() {
           <SettingsRow
             label={
               engine ? (
-                <span className="font-mono text-xs font-normal break-all">
+                <span className={styles.monoPathNormal}>
                   {usingHost ? i18n.formatMessage(messages["settings.profileHostPartition"]) : engine.profileDir}
                 </span>
               ) : (
-                <span className="type-caption flex items-center gap-2"><Spinner /></span>
+                <span className={cn("type-caption", styles.inlineRow)}><Spinner /></span>
               )
             }
             hint={
@@ -325,7 +327,7 @@ export function BrowserSettingsPage() {
         </Alert>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className={styles.wrapRow}>
         <StatefulButton
           type="button"
           size="sm"
