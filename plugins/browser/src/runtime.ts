@@ -29,6 +29,7 @@ import {
   CloseBrowser,
   CreateBrowser,
   EngineStatusChanged,
+  FALLBACK_VIEWPORT,
   GetEngineStatus,
   InstallChromium,
   RemoveManagedChromium,
@@ -157,10 +158,9 @@ const browserModule = defineModule(plugin => {
           },
           create(input) {
             const url = input.url ? normalizeUrl(input.url) : "about:blank";
-            const defaults = settings.get().defaultViewport;
             const viewport = {
-              width: input.width ?? defaults.width,
-              height: input.height ?? defaults.height,
+              width: input.width ?? FALLBACK_VIEWPORT.width,
+              height: input.height ?? FALLBACK_VIEWPORT.height,
             };
             return {
               title: input.title ?? defaultTitleForUrl(url),

@@ -2,6 +2,8 @@ import { mkdir } from "node:fs/promises";
 import type { BrowserContext, Page } from "playwright-core";
 import type { BrowserSettings, Viewport } from "./contract.ts";
 import type { BrowserEngineManager } from "./engine.ts";
+import { PAGE_INTERACTION_SCRIPT } from "./page-interaction.ts";
+import { ensureCaptureExtension, VideoStreamBridge } from "./video-bridge.ts";
 
 export class BrowserError extends Error {
   constructor(readonly code: string, message: string) {
@@ -14,6 +16,8 @@ export interface PageLease {
   readonly id: string;
   readonly page: Page;
   readonly context: BrowserContext;
+  readonly tabId: number | null;
+  readonly videoBridge: VideoStreamBridge | null;
   release(): Promise<void>;
 }
 
@@ -26,7 +30,9 @@ export interface PageLease {
 export class BrowserSingleton {
   private context: BrowserContext | null = null;
   private initialPage: Page | null = null;
-  private readonly leases = new Map<string, Page>();
+  private initialTabId: number | null = null;
+  private videoBridge: VideoStreamBridge | null = null;
+  private readonly leases = new Map<string, { page: Page; tabId: number | null }>();
   private readonly crashListeners = new Map<string, () => void>();
   private queue: Promise<void> = Promise.resolve();
 
@@ -50,48 +56,67 @@ export class BrowserSingleton {
   acquire(leaseId: string, viewport: Viewport, onCrash: () => void): Promise<PageLease> {
     return this.enqueue(async () => {
       const existing = this.leases.get(leaseId);
-      if (existing && !existing.isClosed() && this.context) {
+      if (existing && !existing.page.isClosed() && this.context) {
         this.crashListeners.set(leaseId, onCrash);
-        return this.makeLease(leaseId, existing, this.context);
+        return this.makeLease(leaseId, existing.page, this.context, existing.tabId, this.videoBridge);
       }
 
       const context = await this.ensureContext();
       let page: Page;
+      let tabId: number | null = null;
       if (this.initialPage && !this.initialPage.isClosed()) {
         page = this.initialPage;
+        tabId = this.initialTabId;
         this.initialPage = null;
+        this.initialTabId = null;
       } else {
+        const beforeIds = this.videoBridge?.available ? new Set(await this.videoBridge.listTabIds()) : null;
         page = await context.newPage();
+        if (beforeIds && this.videoBridge?.available) {
+          const afterIds = await this.videoBridge.listTabIds();
+          tabId = afterIds.find(id => !beforeIds.has(id)) ?? null;
+        }
       }
       await page.setViewportSize(viewport);
-      this.leases.set(leaseId, page);
+      this.leases.set(leaseId, { page, tabId });
       this.crashListeners.set(leaseId, onCrash);
       this.onLeaseCountChanged();
-      return this.makeLease(leaseId, page, context);
+      return this.makeLease(leaseId, page, context, tabId, this.videoBridge);
     });
   }
 
   release(leaseId: string): Promise<void> {
     return this.enqueue(async () => {
-      const page = this.leases.get(leaseId);
+      const entry = this.leases.get(leaseId);
       this.leases.delete(leaseId);
       this.crashListeners.delete(leaseId);
-      if (!page) return;
+      if (!entry) return;
 
       const context = this.context;
+      const bridge = this.videoBridge;
       if (this.leases.size === 0 && context) {
         this.context = null;
         this.initialPage = null;
+        this.initialTabId = null;
+        this.videoBridge = null;
+        if (bridge) {
+          await bridge.close().catch(() => {});
+        }
         try {
           await context.close();
         } catch (error) {
           this.logError("Failed to close shared Chromium context.", error);
         }
-      } else if (!page.isClosed()) {
-        try {
-          await page.close({ runBeforeUnload: false });
-        } catch {
-          /* Page already closed. */
+      } else {
+        if (bridge && entry.tabId !== null) {
+          await bridge.stopCapture(entry.tabId).catch(() => {});
+        }
+        if (!entry.page.isClosed()) {
+          try {
+            await entry.page.close({ runBeforeUnload: false });
+          } catch {
+            /* Page already closed. */
+          }
         }
       }
       this.onLeaseCountChanged();
@@ -101,11 +126,17 @@ export class BrowserSingleton {
   closeAll(): Promise<void> {
     return this.enqueue(async () => {
       const context = this.context;
+      const bridge = this.videoBridge;
       const listeners = [...this.crashListeners.values()];
       this.context = null;
       this.initialPage = null;
+      this.initialTabId = null;
+      this.videoBridge = null;
       this.leases.clear();
       this.crashListeners.clear();
+      if (bridge) {
+        await bridge.close().catch(() => {});
+      }
       if (context) {
         try {
           await context.close();
@@ -120,12 +151,20 @@ export class BrowserSingleton {
     });
   }
 
-  private makeLease(id: string, page: Page, context: BrowserContext): PageLease {
+  private makeLease(
+    id: string,
+    page: Page,
+    context: BrowserContext,
+    tabId: number | null,
+    videoBridge: VideoStreamBridge | null,
+  ): PageLease {
     let released = false;
     return {
       id,
       page,
       context,
+      tabId,
+      videoBridge,
       release: () => {
         if (released) return Promise.resolve();
         released = true;
@@ -147,31 +186,80 @@ export class BrowserSingleton {
     const pw = await this.engine.playwright();
     await mkdir(this.engine.profileDir, { recursive: true });
 
+    let extFiles: { extDir: string; extensionId: string } | null = null;
+    let bridge: VideoStreamBridge | null = null;
+    try {
+      extFiles = await ensureCaptureExtension(this.engine.cacheDir);
+      bridge = new VideoStreamBridge(this.logError);
+      await bridge.startServer();
+    } catch (error) {
+      this.logError("Failed to prepare hardware video bridge; will use screencast.", error);
+      if (bridge) await bridge.close().catch(() => {});
+      bridge = null;
+      extFiles = null;
+    }
+
+    const args: string[] = [
+      "--disable-blink-features=AutomationControlled",
+      "--no-first-run",
+      "--no-default-browser-check",
+    ];
+    if (settings.headless) {
+      args.push("--headless=new", "--force-device-scale-factor=2");
+    }
+    if (extFiles) {
+      args.push(
+        `--disable-extensions-except=${extFiles.extDir}`,
+        `--load-extension=${extFiles.extDir}`,
+        `--allowlisted-extension-id=${extFiles.extensionId}`,
+      );
+    }
+
     let context: BrowserContext;
     try {
       context = await pw.chromium.launchPersistentContext(this.engine.profileDir, {
         executablePath: resolved.executablePath,
         headless: settings.headless,
         viewport: null,
-        args: [
-          "--disable-blink-features=AutomationControlled",
-          "--no-first-run",
-          "--no-default-browser-check",
-          ...(settings.headless ? ["--force-device-scale-factor=2"] : []),
-        ],
+        args,
       });
     } catch (error) {
+      if (bridge) await bridge.close().catch(() => {});
       const message = error instanceof Error ? error.message : String(error);
       throw new BrowserError("launch_failed", `Failed to launch Chromium (${resolved.source}): ${message}`);
     }
 
+    await context.addInitScript(PAGE_INTERACTION_SCRIPT).catch(error => {
+      this.logError("Failed to register page interaction init script.", error);
+    });
+
     this.context = context;
     this.initialPage = context.pages()[0] ?? null;
+    if (this.initialPage && !this.initialPage.isClosed()) {
+      await this.initialPage.evaluate(PAGE_INTERACTION_SCRIPT).catch(() => {});
+    }
+
+    if (bridge && extFiles) {
+      const attached = await bridge.attachContext(context, extFiles.extensionId);
+      if (attached) {
+        this.videoBridge = bridge;
+        const tabIds = await bridge.listTabIds();
+        this.initialTabId = tabIds[0] ?? null;
+      } else {
+        await bridge.close().catch(() => {});
+        this.videoBridge = null;
+        this.initialTabId = null;
+      }
+    }
 
     context.once("close", () => {
       if (this.context !== context) return;
+      const closingBridge = this.videoBridge;
       this.context = null;
       this.initialPage = null;
+      this.initialTabId = null;
+      this.videoBridge = null;
+      if (closingBridge) void closingBridge.close().catch(() => {});
       const listeners = [...this.crashListeners.values()];
       this.leases.clear();
       this.crashListeners.clear();

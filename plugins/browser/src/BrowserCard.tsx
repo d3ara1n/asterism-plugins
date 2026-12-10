@@ -5,8 +5,7 @@ import {
   type ClipboardEvent,
   type FormEvent,
   type KeyboardEvent,
-  type MouseEvent,
-  type WheelEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { ArrowLeft, ArrowRight, Globe, Network, Play, Power, RotateCw, Settings, Square, Terminal, Trash2 } from "lucide-react";
 import {
@@ -45,8 +44,9 @@ import {
   type BrowserResourceState,
   type BrowserState,
 } from "./contract.ts";
+import { PREFERRED_VIDEO_CODECS } from "./driver.ts";
 import { messages, namespace } from "./messages.ts";
-import { useBrowserLink, type BrowserFrame } from "./browser-link.ts";
+import { useBrowserLink, type BrowserFrame, type BrowserVideoChunk } from "./browser-link.ts";
 
 const STATE_TONES: Record<BrowserState, CardStatusTone> = {
   inactive: "neutral",
@@ -56,6 +56,47 @@ const STATE_TONES: Record<BrowserState, CardStatusTone> = {
   error: "error",
 };
 
+interface BrowserImageDecoder {
+  decode(): Promise<{ image: VideoFrame }>;
+  close(): void;
+}
+type ImageDecoderConstructor = new (init: { type: string; data: Uint8Array }) => BrowserImageDecoder;
+
+let supportedDecoderCodecsPromise: Promise<readonly string[]> | null = null;
+
+function probeSupportedDecoderCodecs(): Promise<readonly string[]> {
+  if (supportedDecoderCodecsPromise) return supportedDecoderCodecsPromise;
+  supportedDecoderCodecsPromise = (async () => {
+    if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
+      return [];
+    }
+    const supported: string[] = [];
+    for (const codec of PREFERRED_VIDEO_CODECS) {
+      try {
+        const hw = await VideoDecoder.isConfigSupported({
+          codec,
+          hardwareAcceleration: "prefer-hardware",
+          optimizeForLatency: true,
+        });
+        if (hw.supported) {
+          supported.push(codec);
+          continue;
+        }
+        const sw = await VideoDecoder.isConfigSupported({
+          codec,
+          hardwareAcceleration: "no-preference",
+          optimizeForLatency: true,
+        });
+        if (sw.supported) supported.push(codec);
+      } catch {
+        /* Codec unsupported. */
+      }
+    }
+    return supported;
+  })();
+  return supportedDecoderCodecsPromise;
+}
+
 function cdpModifiers(event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
   return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
 }
@@ -64,6 +105,16 @@ function cdpButton(button: number): "left" | "middle" | "right" {
   if (button === 1) return "middle";
   if (button === 2) return "right";
   return "left";
+}
+
+function editCommandsForKey(event: KeyboardEvent): readonly string[] | undefined {
+  const primary = event.metaKey || event.ctrlKey;
+  if (!primary || event.altKey) return undefined;
+  const k = event.key.toLowerCase();
+  if (k === "a" && !event.shiftKey) return ["selectAll"];
+  if (k === "z") return event.shiftKey ? ["redo"] : ["undo"];
+  if (k === "y" && !event.shiftKey) return ["redo"];
+  return undefined;
 }
 
 export function BrowserHeader({ data }: { data: BrowserResourceState }) {
@@ -131,14 +182,21 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
   const calls = useRendererCalls();
   const settings = useRendererSettings();
   const i18n = useI18n();
-  const { link, status, end } = useBrowserLink(object, data);
+  const { link, status, cursor, ime, end } = useBrowserLink(object, data);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imeRef = useRef<HTMLInputElement>(null);
   const stageSizeRef = useRef({ width: data.viewport.width, height: data.viewport.height, dpr: 1 });
-  const lastMoveRef = useRef(0);
+  const statusStateRef = useRef<BrowserState>(status.state);
+  statusStateRef.current = status.state;
   const composingRef = useRef(false);
+
+  // rAF-coalesced pointer move & wheel buffers so high-rate trackpad/mouse streams stay smooth without IPC floods.
+  const pendingMoveRef = useRef<{ x: number; y: number; buttons: number; modifiers: number } | null>(null);
+  const moveRafRef = useRef(0);
+  const pendingWheelRef = useRef<{ x: number; y: number; deltaX: number; deltaY: number; modifiers: number } | null>(null);
+  const wheelRafRef = useRef(0);
 
   const [urlDraft, setUrlDraft] = useState(status.url || data.url);
   const [urlFocused, setUrlFocused] = useState(false);
@@ -149,30 +207,38 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     if (!urlFocused) setUrlDraft(status.url || data.url);
   }, [status.url, data.url, urlFocused]);
 
-  // Bind Chromium's real viewport 1:1 to the container's unscaled layout dimensions (immune to React Flow canvas zoom).
+  // Bind Chromium's real viewport 1:1 to the container's unscaled layout dimensions (immune to React Flow canvas zoom)
+  // and advertise hardware-accelerated WebCodecs decoder support.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
+    let disposed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let sentOnce = false;
     let lastW = 0;
     let lastH = 0;
     let lastDpr = 0;
+    let codecs: readonly string[] = [];
+    let codecsKey = "";
 
     const pushSize = (immediate: boolean) => {
+      if (disposed) return;
       const w = Math.max(200, Math.round(stage.clientWidth));
       const h = Math.max(160, Math.round(stage.clientHeight));
       if (stage.clientWidth <= 0 || stage.clientHeight <= 0) return;
       const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
       stageSizeRef.current = { width: w, height: h, dpr };
 
-      if (w === lastW && h === lastH && dpr === lastDpr && sentOnce) return;
+      const nextCodecsKey = codecs.join(",");
+      if (w === lastW && h === lastH && dpr === lastDpr && nextCodecsKey === codecsKey && sentOnce) return;
       const emit = () => {
+        if (disposed) return;
         lastW = w;
         lastH = h;
         lastDpr = dpr;
+        codecsKey = nextCodecsKey;
         sentOnce = true;
-        link.send({ type: "viewer", width: w, height: h, dpr, active: true });
+        link.send({ type: "viewer", width: w, height: h, dpr, active: true, codecs });
       };
 
       if (timer) clearTimeout(timer);
@@ -184,20 +250,142 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     };
 
     pushSize(true);
+    void probeSupportedDecoderCodecs().then(probed => {
+      if (disposed) return;
+      codecs = probed;
+      pushSize(true);
+    });
+
     const observer = new ResizeObserver(() => pushSize(false));
     observer.observe(stage);
     return () => {
+      disposed = true;
       if (timer) clearTimeout(timer);
       observer.disconnect();
       link.send({ type: "viewer", width: 0, height: 0, dpr: 1, active: false });
     };
   }, [link]);
 
-  // Decode binary JPEG frames off the main thread via createImageBitmap and draw 1:1 anchored at top-left so resizes never stretch.
+  const drawSurfaceImage = (source: CanvasImageSource, logicalW: number, logicalH: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const { width: stageW, height: stageH, dpr } = stageSizeRef.current;
+    const targetW = Math.max(1, Math.round(stageW * dpr));
+    const targetH = Math.max(1, Math.round(stageH * dpr));
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return;
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, targetW, targetH);
+    }
+    const drawW = Math.round(logicalW * dpr);
+    const drawH = Math.round(logicalH * dpr);
+    ctx.drawImage(source, 0, 0, drawW, drawH);
+  };
+
+  // Tier 2 renderer: Hardware-accelerated WebCodecs VideoDecoder -> VideoFrame -> Canvas.
+  useEffect(() => {
+    if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") return;
+    let disposed = false;
+    let decoder: VideoDecoder | null = null;
+    let configuredKey = "";
+    let hasKeyFrame = false;
+    let latestLogical = { width: 0, height: 0 };
+    let lastKeyframeReq = 0;
+
+    const resetDecoder = () => {
+      if (decoder) {
+        try { if (decoder.state !== "closed") decoder.close(); } catch { /* ignore */ }
+        decoder = null;
+      }
+      configuredKey = "";
+      hasKeyFrame = false;
+    };
+
+    const requestKeyFrameThrottled = () => {
+      const now = performance.now();
+      if (now - lastKeyframeReq < 350) return;
+      lastKeyframeReq = now;
+      link.send({ type: "keyframe" });
+    };
+
+    const handleVideoChunk = (chunk: BrowserVideoChunk) => {
+      if (disposed) return;
+      const specKey = `${chunk.codec}:${chunk.codedWidth}x${chunk.codedHeight}`;
+      if (!decoder || decoder.state === "closed" || configuredKey !== specKey) {
+        if (!chunk.key) {
+          requestKeyFrameThrottled();
+          return;
+        }
+        resetDecoder();
+        const nextDecoder = new VideoDecoder({
+          output(videoFrame) {
+            try {
+              if (!disposed) {
+                drawSurfaceImage(videoFrame, latestLogical.width || videoFrame.displayWidth, latestLogical.height || videoFrame.displayHeight);
+              }
+            } finally {
+              videoFrame.close();
+            }
+          },
+          error() {
+            resetDecoder();
+            requestKeyFrameThrottled();
+          },
+        });
+        try {
+          nextDecoder.configure({
+            codec: chunk.codec,
+            codedWidth: chunk.codedWidth,
+            codedHeight: chunk.codedHeight,
+            hardwareAcceleration: "prefer-hardware",
+            optimizeForLatency: true,
+          });
+          decoder = nextDecoder;
+          configuredKey = specKey;
+        } catch {
+          try { nextDecoder.close(); } catch { /* ignore */ }
+          return;
+        }
+      }
+
+      if (!hasKeyFrame) {
+        if (!chunk.key) {
+          requestKeyFrameThrottled();
+          return;
+        }
+        hasKeyFrame = true;
+      }
+
+      latestLogical = { width: chunk.width, height: chunk.height };
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: chunk.key ? "key" : "delta",
+          timestamp: chunk.timestamp,
+          data: chunk.data,
+        }));
+      } catch {
+        resetDecoder();
+        requestKeyFrameThrottled();
+      }
+    };
+
+    const detach = link.attachVideo(handleVideoChunk);
+    return () => {
+      disposed = true;
+      detach();
+      resetDecoder();
+    };
+  }, [link]);
+
+  // Tier 1 fallback renderer: zero-Blob ImageDecoder (when available) or off-main-thread createImageBitmap.
   useEffect(() => {
     let disposed = false;
     let decoding = false;
     let latestPending: BrowserFrame | null = null;
+    const ImageDecoderApi = (globalThis as { ImageDecoder?: ImageDecoderConstructor }).ImageDecoder;
 
     const renderFrame = async (frame: BrowserFrame) => {
       decoding = true;
@@ -205,34 +393,31 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         const bytes = frame.data.byteOffset === 0 && frame.data.byteLength === frame.data.buffer.byteLength
           ? frame.data
           : frame.data.slice();
-        const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "image/jpeg" });
-        const bitmap = await createImageBitmap(blob);
-        try {
-          const canvas = canvasRef.current;
-          if (!disposed && canvas) {
-            const { width: stageW, height: stageH, dpr } = stageSizeRef.current;
-            const targetW = Math.max(1, Math.round(stageW * dpr));
-            const targetH = Math.max(1, Math.round(stageH * dpr));
-            const ctx = canvas.getContext("2d");
-            if (ctx) {
-              if (canvas.width !== targetW || canvas.height !== targetH) {
-                canvas.width = targetW;
-                canvas.height = targetH;
-                ctx.fillStyle = "#ffffff";
-                ctx.fillRect(0, 0, targetW, targetH);
-              }
-              const drawW = Math.round(frame.width * dpr);
-              const drawH = Math.round(frame.height * dpr);
-              ctx.drawImage(bitmap, 0, 0, drawW, drawH);
+
+        if (ImageDecoderApi) {
+          const dec = new ImageDecoderApi({ type: "image/jpeg", data: bytes });
+          try {
+            const { image } = await dec.decode();
+            try {
+              if (!disposed) drawSurfaceImage(image, frame.width, frame.height);
+            } finally {
+              image.close();
             }
+          } finally {
+            dec.close();
           }
-        } finally {
-          bitmap.close();
+        } else {
+          const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "image/jpeg" });
+          const bitmap = await createImageBitmap(blob);
+          try {
+            if (!disposed) drawSurfaceImage(bitmap, frame.width, frame.height);
+          } finally {
+            bitmap.close();
+          }
         }
       } catch {
         /* Ignore malformed or interrupted frame decode. */
       } finally {
-        link.send({ type: "ack", sessionId: frame.sessionId });
         decoding = false;
         if (!disposed && latestPending) {
           const next = latestPending;
@@ -244,7 +429,6 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
 
     const detach = link.attachFrame(frame => {
       if (decoding) {
-        if (latestPending) link.send({ type: "ack", sessionId: latestPending.sessionId });
         latestPending = frame;
         return;
       }
@@ -256,6 +440,84 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       detach();
     };
   }, [link]);
+
+  // Non-passive wheel listener with rAF coalescing and deltaMode normalization so scrolling never jitters the workbench.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const flushWheel = () => {
+      wheelRafRef.current = 0;
+      const queued = pendingWheelRef.current;
+      pendingWheelRef.current = null;
+      if (!queued) return;
+      link.send({
+        type: "mouse",
+        action: "wheel",
+        x: queued.x,
+        y: queued.y,
+        deltaX: queued.deltaX,
+        deltaY: queued.deltaY,
+        modifiers: queued.modifiers,
+      });
+    };
+
+    const onWheel = (event: WheelEvent) => {
+      const state = statusStateRef.current;
+      if (state === "inactive" || state === "starting") return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const { width, height } = stageSizeRef.current;
+      const x = Math.max(0, Math.min(width, Math.round(((event.clientX - rect.left) / rect.width) * width)));
+      const y = Math.max(0, Math.min(height, Math.round(((event.clientY - rect.top) / rect.height) * height)));
+
+      const scale = event.deltaMode === WheelEvent.DOM_DELTA_LINE
+        ? 16
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+          ? height
+          : 1;
+      const dx = event.deltaX * scale;
+      const dy = event.deltaY * scale;
+
+      const existing = pendingWheelRef.current;
+      if (existing) {
+        existing.x = x;
+        existing.y = y;
+        existing.deltaX += dx;
+        existing.deltaY += dy;
+        existing.modifiers = cdpModifiers(event);
+      } else {
+        pendingWheelRef.current = { x, y, deltaX: dx, deltaY: dy, modifiers: cdpModifiers(event) };
+      }
+      if (!wheelRafRef.current) {
+        wheelRafRef.current = requestAnimationFrame(flushWheel);
+      }
+    };
+
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener("wheel", onWheel);
+      if (wheelRafRef.current) {
+        cancelAnimationFrame(wheelRafRef.current);
+        wheelRafRef.current = 0;
+      }
+      pendingWheelRef.current = null;
+    };
+  }, [link]);
+
+  // Cancel any pending pointer move rAF on unmount.
+  useEffect(() => {
+    return () => {
+      if (moveRafRef.current) {
+        cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = 0;
+      }
+      pendingMoveRef.current = null;
+    };
+  }, []);
 
   const toLogicalCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const canvas = canvasRef.current;
@@ -269,6 +531,25 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       x: Math.max(0, Math.min(width, x)),
       y: Math.max(0, Math.min(height, y)),
     };
+  };
+
+  const flushPendingMove = () => {
+    if (moveRafRef.current) {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = 0;
+    }
+    const move = pendingMoveRef.current;
+    pendingMoveRef.current = null;
+    if (!move) return;
+    link.send({
+      type: "mouse",
+      action: "move",
+      x: move.x,
+      y: move.y,
+      buttons: move.buttons,
+      clickCount: 0,
+      modifiers: move.modifiers,
+    });
   };
 
   const handleStart = async () => {
@@ -293,42 +574,79 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     imeRef.current?.focus({ preventScroll: true });
   };
 
-  const handleMouse = (action: "move" | "down" | "up", event: MouseEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (status.state === "inactive" || status.state === "starting") return;
-    if (action === "down") {
-      imeRef.current?.focus({ preventScroll: true });
+    imeRef.current?.focus({ preventScroll: true });
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* Ignore synthetic pointer capture failures. */
     }
-    if (action === "move") {
-      const now = performance.now();
-      if (now - lastMoveRef.current < 16) return;
-      lastMoveRef.current = now;
-    }
+    flushPendingMove();
     const coords = toLogicalCoords(event.clientX, event.clientY);
     if (!coords) return;
     link.send({
       type: "mouse",
-      action,
+      action: "down",
       x: coords.x,
       y: coords.y,
-      button: action === "move" ? undefined : cdpButton(event.button),
+      button: cdpButton(event.button),
       buttons: event.buttons,
-      clickCount: action === "move" ? 0 : Math.max(1, event.detail),
+      clickCount: Math.max(1, event.detail),
       modifiers: cdpModifiers(event),
     });
   };
 
-  const handleWheel = (event: WheelEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (status.state === "inactive" || status.state === "starting") return;
-    event.stopPropagation();
+    const coords = toLogicalCoords(event.clientX, event.clientY);
+    if (!coords) return;
+    pendingMoveRef.current = {
+      x: coords.x,
+      y: coords.y,
+      buttons: event.buttons,
+      modifiers: cdpModifiers(event),
+    };
+    if (!moveRafRef.current) {
+      moveRafRef.current = requestAnimationFrame(flushPendingMove);
+    }
+  };
+
+  const handlePointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (status.state === "inactive" || status.state === "starting") return;
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      /* Ignore release errors. */
+    }
+    flushPendingMove();
     const coords = toLogicalCoords(event.clientX, event.clientY);
     if (!coords) return;
     link.send({
       type: "mouse",
-      action: "wheel",
+      action: "up",
       x: coords.x,
       y: coords.y,
-      deltaX: event.deltaX,
-      deltaY: event.deltaY,
+      button: cdpButton(event.button),
+      buttons: event.buttons,
+      clickCount: Math.max(1, event.detail),
+      modifiers: cdpModifiers(event),
+    });
+  };
+
+  const handlePointerLeave = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (status.state === "inactive" || status.state === "starting") return;
+    if (event.buttons !== 0) return;
+    flushPendingMove();
+    link.send({
+      type: "mouse",
+      action: "move",
+      x: -1,
+      y: -1,
+      buttons: 0,
+      clickCount: 0,
       modifiers: cdpModifiers(event),
     });
   };
@@ -346,9 +664,22 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     event.stopPropagation();
     if (status.state === "inactive" || status.state === "starting") return;
     if (composingRef.current || event.nativeEvent.isComposing || event.key === "Process") return;
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "v") return;
+
+    const primary = event.metaKey || event.ctrlKey;
+    const lower = event.key.toLowerCase();
+    // Let native paste fire onPaste -> Input.insertText.
+    if (primary && !event.altKey && lower === "v") return;
+    // Bridge copy & cut back to the host OS clipboard.
+    if (primary && !event.altKey && !event.shiftKey && (lower === "c" || lower === "x")) {
+      event.preventDefault();
+      link.send({ type: "clipboard", action: lower === "c" ? "copy" : "cut" });
+      return;
+    }
+
+    const commands = editCommandsForKey(event);
     const printable = event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
     if (
+      commands ||
       event.key === "Tab" ||
       event.key === "Backspace" ||
       event.key === "ArrowUp" ||
@@ -367,6 +698,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       text: printable ? event.key : event.key === "Enter" ? "\r" : undefined,
       keyCode: event.keyCode,
       modifiers: cdpModifiers(event),
+      ...(commands ? { commands } : {}),
     });
   };
 
@@ -374,7 +706,9 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     event.stopPropagation();
     if (status.state === "inactive" || status.state === "starting") return;
     if (composingRef.current || event.nativeEvent.isComposing || event.key === "Process") return;
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "v") return;
+    const primary = event.metaKey || event.ctrlKey;
+    const lower = event.key.toLowerCase();
+    if (primary && !event.altKey && (lower === "v" || lower === "c" || lower === "x")) return;
     link.send({
       type: "key",
       action: "up",
@@ -438,7 +772,13 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       >
         <input
           ref={imeRef}
-          className="pointer-events-none absolute top-0 left-0 size-px opacity-0"
+          className="pointer-events-none absolute opacity-0"
+          style={{
+            left: ime.active ? ime.x : 0,
+            top: ime.active ? ime.y : 0,
+            width: Math.max(1, ime.active ? Math.min(ime.width, 240) : 1),
+            height: Math.max(1, ime.active ? ime.height : 1),
+          }}
           aria-hidden="true"
           tabIndex={-1}
           onKeyDown={handleKeyDown}
@@ -455,10 +795,12 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         <canvas
           ref={canvasRef}
           className="absolute inset-0 block size-full bg-white"
-          onMouseMove={e => handleMouse("move", e)}
-          onMouseDown={e => handleMouse("down", e)}
-          onMouseUp={e => handleMouse("up", e)}
-          onWheel={handleWheel}
+          style={{ cursor: isAlive ? cursor : "default" }}
+          onPointerMove={handlePointerMove}
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onPointerLeave={handlePointerLeave}
           onContextMenu={e => e.preventDefault()}
         />
 

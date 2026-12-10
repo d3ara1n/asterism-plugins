@@ -25,7 +25,6 @@ import {
   Input,
   Item,
   ItemContent,
-  NumberInput,
   Progress,
   SettingsGroup,
   SettingsRow,
@@ -104,10 +103,6 @@ export function BrowserSettingsPage() {
         ...draft,
         executablePath: draft.executablePath.trim(),
         downloadMirror: draft.downloadMirror.trim(),
-        defaultViewport: {
-          width: Math.max(200, Math.min(3840, Math.round(draft.defaultViewport.width || 1280))),
-          height: Math.max(160, Math.min(2160, Math.round(draft.defaultViewport.height || 720))),
-        },
       });
       const updated = await calls.invoke(GetEngineStatus, {}, {});
       setEngine(updated);
@@ -273,47 +268,6 @@ export function BrowserSettingsPage() {
             <AlertDescription>{engine.install.error}</AlertDescription>
           </Alert>
         )}
-      </SettingsSection>
-
-      <SettingsSection title={i18n.formatMessage(messages["settings.viewportTitle"])}>
-        <SettingsGroup>
-          <SettingsRow label={i18n.formatMessage(messages["settings.width"])}>
-            <NumberInput
-              value={draft.defaultViewport.width}
-              defaultValue={1280}
-              min={200}
-              max={3840}
-              step={10}
-              precision={0}
-              unit="px"
-              locale={i18n.locale}
-              label={i18n.formatMessage(messages["settings.width"])}
-              resetLabel={i18n.formatMessage(messages["settings.reset"])}
-              onValueChange={value => setDraft(prev => ({
-                ...prev,
-                defaultViewport: { ...prev.defaultViewport, width: value ?? 1280 },
-              }))}
-            />
-          </SettingsRow>
-          <SettingsRow label={i18n.formatMessage(messages["settings.height"])}>
-            <NumberInput
-              value={draft.defaultViewport.height}
-              defaultValue={720}
-              min={160}
-              max={2160}
-              step={10}
-              precision={0}
-              unit="px"
-              locale={i18n.locale}
-              label={i18n.formatMessage(messages["settings.height"])}
-              resetLabel={i18n.formatMessage(messages["settings.reset"])}
-              onValueChange={value => setDraft(prev => ({
-                ...prev,
-                defaultViewport: { ...prev.defaultViewport, height: value ?? 720 },
-              }))}
-            />
-          </SettingsRow>
-        </SettingsGroup>
       </SettingsSection>
 
       <SettingsSection

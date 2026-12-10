@@ -11,6 +11,7 @@ import {
   type ConsoleEntry,
   type NetworkEntry,
 } from "./contract.ts";
+import type { ImeAnchor } from "./driver.ts";
 
 export interface BrowserFrame {
   data: Uint8Array;
@@ -19,17 +20,36 @@ export interface BrowserFrame {
   sessionId: number;
 }
 
+export interface BrowserVideoChunk {
+  codec: string;
+  key: boolean;
+  data: Uint8Array;
+  codedWidth: number;
+  codedHeight: number;
+  width: number;
+  height: number;
+  timestamp: number;
+}
+
 export type FrameListener = (frame: BrowserFrame) => void;
+export type VideoListener = (chunk: BrowserVideoChunk) => void;
+
+const DEFAULT_IME: ImeAnchor = { active: false, x: 0, y: 0, width: 0, height: 0 };
+const MAX_LOCAL_GOP = 90;
 
 class BrowserLink {
   status: BrowserStatus;
   consoleEntries: ConsoleEntry[] = [];
   networkEntries: NetworkEntry[] = [];
+  cursor = "default";
+  ime: ImeAnchor = DEFAULT_IME;
   end: ChannelEnd | null = null;
   lastFrame: BrowserFrame | null = null;
+  gopChunks: BrowserVideoChunk[] = [];
 
   private readonly listeners = new Set<() => void>();
   private readonly frameListeners = new Set<FrameListener>();
+  private readonly videoListeners = new Set<VideoListener>();
   private users = 0;
   private readonly channel: RendererChannel<BrowserUp, BrowserDown>;
 
@@ -55,6 +75,9 @@ class BrowserLink {
       this.status = message.status;
       if (message.status.state === "inactive") {
         this.lastFrame = null;
+        this.gopChunks = [];
+        this.cursor = "default";
+        this.ime = DEFAULT_IME;
       }
       this.notify();
       return;
@@ -65,6 +88,45 @@ class BrowserLink {
       this.notify();
       return;
     }
+    if (message.type === "cursor") {
+      if (this.cursor !== message.cursor) {
+        this.cursor = message.cursor;
+        this.notify();
+      }
+      return;
+    }
+    if (message.type === "ime") {
+      this.ime = { active: message.active, x: message.x, y: message.y, width: message.width, height: message.height };
+      this.notify();
+      return;
+    }
+    if (message.type === "clipboard") {
+      if (message.text && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(message.text).catch(() => {});
+      }
+      return;
+    }
+    if (message.type === "video") {
+      const chunk: BrowserVideoChunk = {
+        codec: message.codec,
+        key: message.key,
+        data: message.data,
+        codedWidth: message.codedWidth,
+        codedHeight: message.codedHeight,
+        width: message.width,
+        height: message.height,
+        timestamp: message.timestamp,
+      };
+      if (chunk.key) {
+        this.gopChunks = [chunk];
+      } else if (this.gopChunks.length > 0 && this.gopChunks.length < MAX_LOCAL_GOP) {
+        this.gopChunks.push(chunk);
+      }
+      for (const listener of this.videoListeners) {
+        listener(chunk);
+      }
+      return;
+    }
     const frame: BrowserFrame = {
       data: message.data,
       width: message.width,
@@ -72,10 +134,6 @@ class BrowserLink {
       sessionId: message.sessionId,
     };
     this.lastFrame = frame;
-    if (this.frameListeners.size === 0) {
-      this.send({ type: "ack", sessionId: frame.sessionId });
-      return;
-    }
     for (const listener of this.frameListeners) {
       listener(frame);
     }
@@ -98,6 +156,16 @@ class BrowserLink {
     if (this.lastFrame) listener(this.lastFrame);
     return () => {
       this.frameListeners.delete(listener);
+    };
+  }
+
+  attachVideo(listener: VideoListener): () => void {
+    this.videoListeners.add(listener);
+    if (this.gopChunks.length > 0) {
+      for (const chunk of this.gopChunks) listener(chunk);
+    }
+    return () => {
+      this.videoListeners.delete(listener);
     };
   }
 
@@ -147,6 +215,8 @@ export function useBrowserLink(object: RendererObjectContext, initial: BrowserRe
   const status = useSyncExternalStore(current.subscribe, () => current.status);
   const consoleEntries = useSyncExternalStore(current.subscribe, () => current.consoleEntries);
   const networkEntries = useSyncExternalStore(current.subscribe, () => current.networkEntries);
+  const cursor = useSyncExternalStore(current.subscribe, () => current.cursor);
+  const ime = useSyncExternalStore(current.subscribe, () => current.ime);
   const end = useSyncExternalStore(current.subscribe, () => current.end);
-  return { link: current, status, consoleEntries, networkEntries, end };
+  return { link: current, status, consoleEntries, networkEntries, cursor, ime, end };
 }

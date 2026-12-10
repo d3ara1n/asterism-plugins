@@ -79,6 +79,7 @@ export interface ResolvedEngine {
 }
 
 export class BrowserEngineManager {
+  readonly cacheDir: string;
   readonly managedBrowsersDir: string;
   readonly profileDir: string;
   private playwrightPromise: Promise<PlaywrightModule> | null = null;
@@ -91,6 +92,7 @@ export class BrowserEngineManager {
     private readonly getSettings: () => BrowserSettings,
     leaseCount: () => number,
   ) {
+    this.cacheDir = plugin.cacheDir;
     this.managedBrowsersDir = join(plugin.cacheDir, "browsers");
     this.profileDir = join(plugin.dir, "profile");
     this.leaseCount = leaseCount;

@@ -19,8 +19,9 @@ export const viewportSchema = z.strictObject({
 });
 export type Viewport = z.infer<typeof viewportSchema>;
 
+export const FALLBACK_VIEWPORT: Viewport = { width: 1280, height: 720 };
+
 export const browserSettingsSchema = z.strictObject({
-  defaultViewport: viewportSchema,
   executablePath: z.string().max(4096),
   downloadMirror: z.string().max(1024),
   useSystemChromeFallback: z.boolean(),
@@ -29,7 +30,6 @@ export const browserSettingsSchema = z.strictObject({
 export type BrowserSettings = z.infer<typeof browserSettingsSchema>;
 
 export const BrowserSettingsConfig = namespace.config(browserSettingsSchema, {
-  defaultViewport: { width: 1280, height: 720 },
   executablePath: "",
   downloadMirror: "",
   useSystemChromeFallback: true,
@@ -114,8 +114,9 @@ export const inactiveBrowserStatus = (state: BrowserResourceState, engineAvailab
 });
 
 export type BrowserUp =
-  | { type: "viewer"; width: number; height: number; dpr: number; active: boolean }
+  | { type: "viewer"; width: number; height: number; dpr: number; active: boolean; codecs?: readonly string[] }
   | { type: "ack"; sessionId: number }
+  | { type: "keyframe" }
   | {
       type: "mouse";
       action: "move" | "down" | "up" | "wheel";
@@ -136,7 +137,9 @@ export type BrowserUp =
       text?: string;
       keyCode?: number;
       modifiers?: number;
+      commands?: readonly string[];
     }
+  | { type: "clipboard"; action: "copy" | "cut" }
   | { type: "navigate"; url: string }
   | { type: "nav"; action: "back" | "forward" | "reload" | "stop" }
   | { type: "viewport"; width: number; height: number }
@@ -144,7 +147,21 @@ export type BrowserUp =
 
 export type BrowserDown =
   | { type: "status"; status: BrowserStatus }
+  | {
+      type: "video";
+      codec: string;
+      key: boolean;
+      data: Uint8Array;
+      codedWidth: number;
+      codedHeight: number;
+      width: number;
+      height: number;
+      timestamp: number;
+    }
   | { type: "frame"; data: Uint8Array; width: number; height: number; sessionId: number }
+  | { type: "cursor"; cursor: string }
+  | { type: "ime"; active: boolean; x: number; y: number; width: number; height: number }
+  | { type: "clipboard"; text: string }
   | { type: "logs"; console: ConsoleEntry[]; network: NetworkEntry[] };
 
 export const BrowserChannel = defineChannel<BrowserUp, BrowserDown>(namespace.name("page.channel"));
