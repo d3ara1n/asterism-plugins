@@ -16,7 +16,7 @@ This npm workspace contains official companion plugins for Asterism. The distrib
 
 ## Git Commit
 
-- Use Conventional Commits with a lowercase English type. Show the diff or summary and obtain explicit permission before committing.
+- Use Conventional Commits with a lowercase English type. Summarize completed changes and do not commit on your own; once the user asks to commit, commit directly without asking for a second confirmation of the diff or commit message. Commit permission does not include push, release, or other remote writes.
 - AI-assisted commits include both a `Co-Authored-By` trailer for the model and an `Agent-Harness` trailer for the agent software in one contiguous trailer block after the body:
   ```text
   Co-Authored-By: <model-id> <provider-noreply>
