@@ -48,7 +48,8 @@ const browserModule = defineModule(plugin => {
   const pages = new Map<string, { ref: ResourceRef; session: BrowserPageSession; closeActivity(): void }>();
 
   let singleton!: BrowserSingleton;
-  const engine = new BrowserEngineManager(plugin, () => settings.get(), () => singleton.activeLeaseCount);
+  const hostSurfaceCount = () => [...pages.values()].filter(entry => entry.session.usingHostSurface).length;
+  const engine = new BrowserEngineManager(plugin, () => settings.get(), () => singleton.activeLeaseCount + hostSurfaceCount());
   singleton = new BrowserSingleton(
     engine,
     () => settings.get(),
@@ -57,6 +58,7 @@ const browserModule = defineModule(plugin => {
   );
 
   const isEngineAvailable = async () => (await engine.resolveEngine()) !== null;
+  const shouldUseHostSurface = () => plugin.webSurfaces.available && !settings.get().executablePath.trim();
 
   const unsubscribeSettings = settings.subscribe(() => {
     void engine.publishStatus();
@@ -91,8 +93,11 @@ const browserModule = defineModule(plugin => {
       ref.id,
       state,
       singleton,
+      plugin.webSurfaces,
+      shouldUseHostSurface,
       isEngineAvailable,
       alive => {
+        void engine.publishStatus();
         if (!alive) {
           closeActivity();
           return;
@@ -242,6 +247,7 @@ const browserModule = defineModule(plugin => {
         }
       }),
       implementCall(ClearBrowserProfile, async () => {
+        await Promise.allSettled([...pages.values()].map(entry => entry.session.close()));
         return engine.clearProfile(() => singleton.closeAll());
       }),
     ],

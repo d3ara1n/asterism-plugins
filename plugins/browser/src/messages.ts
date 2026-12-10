@@ -38,6 +38,7 @@ export const messages = namespace.messages("en", {
   "settings.title": m("settings.title", "Browser"),
   "settings.summary": m("settings.summary", "Manage the shared Chromium engine and persistent browsing profile."),
   "settings.engineTitle": m("settings.engineTitle", "Chromium Engine"),
+  "settings.engineHostReady": m("settings.engineHostReady", "Built-in host Chromium (zero-copy)"),
   "settings.engineManagedReady": m("settings.engineManagedReady", "Managed Chromium installed"),
   "settings.engineManagedMissing": m("settings.engineManagedMissing", "Managed Chromium not installed"),
   "settings.engineActiveSource": m("settings.engineActiveSource", "Active engine: {source}"),

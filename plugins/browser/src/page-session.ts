@@ -1,3 +1,4 @@
+import type { WebSurface, WebSurfaceEvent, WebSurfaceServices } from "@asterism-app/sdk/runtime";
 import type { CDPSession, Dialog, Page, Request, Response } from "playwright-core";
 import type { z } from "zod";
 import {
@@ -19,6 +20,7 @@ import {
   type browserWaitTargetSchema,
 } from "./contract.ts";
 import { PREFERRED_VIDEO_CODECS, type ImeAnchor, type VideoChunkPacket, type VideoCodecId } from "./driver.ts";
+import { actOnSurface, evalOnSurface, waitOnSurface } from "./host-surface.ts";
 import { CURSOR_BINDING, IME_BINDING, PAGE_INTERACTION_SCRIPT } from "./page-interaction.ts";
 import {
   clipText,
@@ -51,6 +53,7 @@ interface ViewerState {
   dpr: number;
   active: boolean;
   codecs: readonly string[];
+  liveSurface: boolean;
   updatedAt: number;
 }
 
@@ -75,6 +78,10 @@ interface VideoStreamSpec {
 }
 
 export class BrowserPageSession {
+  private surface: WebSurface | null = null;
+  private surfaceUnsub: (() => void) | null = null;
+  private hostRequestMap = new Map<string, { id: number; start: number }>();
+
   private lease: PageLease | null = null;
   private cdp: CDPSession | null = null;
   private startPromise: Promise<void> | null = null;
@@ -84,7 +91,8 @@ export class BrowserPageSession {
   private dpr = 2;
   private readonly viewers = new Map<BrowserViewer, ViewerState>();
 
-  // Streaming state: Tier 2 (hardware WebCodecs) with seamless Tier 1 (pipelined adaptive Screencast) fallback.
+  // Streaming state: Tier 3 (Host OSR LiveSurface), Tier 2 (hardware WebCodecs), Tier 1 (pipelined Screencast).
+  private hostStreamTarget: "none" | "desktop" | "encoded" | "both" = "none";
   private videoSpec: VideoStreamSpec | null = null;
   private videoUnsub: (() => void) | null = null;
   private videoFailed = false;
@@ -109,6 +117,8 @@ export class BrowserPageSession {
     readonly id: string,
     private readonly initialConfig: BrowserResourceState,
     private readonly singleton: BrowserSingleton,
+    private readonly webSurfaces: WebSurfaceServices,
+    private readonly shouldUseHostSurface: () => boolean,
     private readonly isEngineAvailable: () => Promise<boolean>,
     private readonly onAliveChanged: (alive: boolean) => void,
     private readonly logError: (message: string, error?: unknown) => void,
@@ -121,7 +131,11 @@ export class BrowserPageSession {
   }
 
   get alive(): boolean {
-    return this.lease !== null;
+    return this.surface !== null || this.lease !== null;
+  }
+
+  get usingHostSurface(): boolean {
+    return this.surface !== null;
   }
 
   async refreshEngineAvailability(): Promise<void> {
@@ -132,13 +146,14 @@ export class BrowserPageSession {
   }
 
   attachViewer(viewer: BrowserViewer): (message: BrowserUp) => void {
-    this.viewers.set(viewer, { width: 0, height: 0, dpr: 1, active: false, codecs: [], updatedAt: 0 });
+    this.viewers.set(viewer, { width: 0, height: 0, dpr: 1, active: false, codecs: [], liveSurface: false, updatedAt: 0 });
     void this.refreshEngineAvailability().then(() => {
       if (this.viewers.has(viewer)) {
         viewer.send({ type: "status", status: this._status });
         viewer.send({ type: "logs", console: this.consoleEntries, network: this.networkEntries });
         viewer.send({ type: "cursor", cursor: this.lastCursor });
         viewer.send({ type: "ime", ...this.lastIme });
+        viewer.send({ type: "surface", surfaceId: this.surface?.id ?? null });
       }
     });
     return message => {
@@ -155,7 +170,7 @@ export class BrowserPageSession {
 
   async start(): Promise<BrowserStatus> {
     if (this.disposed) throw new BrowserError("page_removed", "The browser resource is no longer available.");
-    if (this.lease && !this.lease.page.isClosed()) return this._status;
+    if (this.surface || (this.lease && !this.lease.page.isClosed())) return this._status;
     if (this.startPromise) {
       await this.startPromise;
       return this._status;
@@ -173,11 +188,22 @@ export class BrowserPageSession {
 
   async close(): Promise<void> {
     await this.stopAllStreams();
+    const surface = this.surface;
+    const surfaceUnsub = this.surfaceUnsub;
     const cdp = this.cdp;
     const lease = this.lease;
+    this.surface = null;
+    this.surfaceUnsub = null;
+    this.hostStreamTarget = "none";
+    this.hostRequestMap.clear();
     this.cdp = null;
     this.lease = null;
     this.videoFailed = false;
+    surfaceUnsub?.();
+    if (surface) {
+      await surface.close().catch(() => {});
+      this.onAliveChanged(false);
+    }
     if (cdp) {
       try { await cdp.detach(); } catch { /* already detached */ }
     }
@@ -185,6 +211,7 @@ export class BrowserPageSession {
       await lease.release();
       this.onAliveChanged(false);
     }
+    this.broadcastSurfaceId(null);
     const available = await this.isEngineAvailable();
     this._status = {
       ...this._status,
@@ -219,8 +246,46 @@ export class BrowserPageSession {
     signal: AbortSignal,
   ): Promise<z.infer<typeof BrowserRead.schema>> {
     signal.throwIfAborted();
-    const page = await this.ensurePage(signal);
+    await this.ensureBackend(signal);
     const source = target?.source ?? "snapshot";
+
+    if (this.surface) {
+      const surface = this.surface;
+      const meta = {
+        url: await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url),
+        title: await evalOnSurface<string>(surface, "document.title").catch(() => this._status.title),
+        viewport: { ...this._status.viewport },
+        consoleErrors: this._status.errorCount,
+        networkErrors: this._status.networkErrorCount,
+        lastDialog: this._status.lastDialog,
+      };
+      if (source === "console") {
+        const formatted = formatConsoleLogs(this.consoleEntries, { onlyErrors: target?.onlyErrors, limit: target?.limit });
+        return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
+      }
+      if (source === "network") {
+        const formatted = formatNetworkLogs(this.networkEntries, { onlyErrors: target?.onlyErrors, limit: target?.limit });
+        return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
+      }
+      if (source === "text") {
+        const maxChars = target?.limit ? target.limit * 100 : 24_000;
+        const rawText = await evalOnSurface<string>(surface, "document.body?.innerText ?? ''");
+        const formatted = clipText(String(rawText ?? ""), maxChars);
+        return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
+      }
+      const maxChars = target?.limit ? target.limit * 100 : 24_000;
+      const extracted = await evalOnSurface<{ nodes: SnapshotNode[]; refCount: number }>(surface, EXTRACT_SNAPSHOT_SCRIPT);
+      const formatted = formatSnapshot(extracted?.nodes ?? [], maxChars);
+      return {
+        source: "snapshot",
+        ...meta,
+        content: formatted.content,
+        truncated: formatted.truncated,
+        refCount: extracted?.refCount ?? 0,
+      };
+    }
+
+    const page = await this.ensurePage(signal);
     const meta = {
       url: page.url(),
       title: await page.title().catch(() => this._status.title),
@@ -259,6 +324,17 @@ export class BrowserPageSession {
 
   async see(fullPage: boolean, signal: AbortSignal): Promise<{ png: Uint8Array; url: string; title: string; viewport: Viewport; fullPage: boolean }> {
     signal.throwIfAborted();
+    await this.ensureBackend(signal);
+    if (this.surface) {
+      const png = await this.surface.screenshot({ fullPage });
+      return {
+        png,
+        url: await evalOnSurface<string>(this.surface, "location.href").catch(() => this._status.url),
+        title: await evalOnSurface<string>(this.surface, "document.title").catch(() => this._status.title),
+        viewport: { ...this._status.viewport },
+        fullPage,
+      };
+    }
     const page = await this.ensurePage(signal);
     const buffer = await page.screenshot({ type: "png", fullPage });
     return {
@@ -276,10 +352,19 @@ export class BrowserPageSession {
     signal: AbortSignal,
   ): Promise<z.infer<typeof BrowserWait.schema>> {
     signal.throwIfAborted();
-    const page = await this.ensurePage(signal);
+    await this.ensureBackend(signal);
     const started = Date.now();
     const timeoutMs = timeoutSeconds !== undefined ? Math.round(timeoutSeconds * 1000) : 30_000;
 
+    if (this.surface) {
+      const matched = await waitOnSurface(this.surface, target, timeoutMs, signal);
+      const url = await evalOnSurface<string>(this.surface, "location.href").catch(() => this._status.url);
+      const title = await evalOnSurface<string>(this.surface, "document.title").catch(() => this._status.title);
+      this.patchStatus({ url, title });
+      return { url, title, elapsedMs: Date.now() - started, matched };
+    }
+
+    const page = await this.ensurePage(signal);
     let matched = "networkidle";
     await this.withAbort(signal, async () => {
       if (!target || (!target.selector && !target.text && !target.url)) {
@@ -315,11 +400,49 @@ export class BrowserPageSession {
     signal: AbortSignal,
   ): Promise<z.infer<typeof BrowserNavigate.schema>> {
     signal.throwIfAborted();
-    const page = await this.ensurePage(signal);
+    await this.ensureBackend(signal);
     if (args.viewport) {
       await this.setViewport(args.viewport);
     }
     const action = args.action ?? (args.url ? "goto" : "reload");
+
+    if (this.surface) {
+      const surface = this.surface;
+      this.patchStatus({ state: "navigating", error: null });
+      try {
+        await this.withAbort(signal, async () => {
+          if (action === "goto") {
+            if (!args.url) throw new BrowserError("invalid_argument", "Provide args.url for goto navigation.");
+            await surface.navigate(normalizeUrl(args.url));
+          } else if (action === "back") {
+            await surface.goBack();
+          } else if (action === "forward") {
+            await surface.goForward();
+          } else {
+            await surface.reload();
+          }
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.patchStatus({ state: "ready", error: message });
+        throw error instanceof BrowserError ? error : new BrowserError("navigation_failed", message);
+      }
+      const url = await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url);
+      const title = await evalOnSurface<string>(surface, "document.title").catch(() => this._status.title);
+      this.patchStatus({ state: "ready", error: null, url, title });
+      return {
+        url: this._status.url,
+        title: this._status.title,
+        status: null,
+        viewport: { ...this._status.viewport },
+        canGoBack: this._status.canGoBack,
+        canGoForward: this._status.canGoForward,
+        consoleErrors: this._status.errorCount,
+        networkErrors: this._status.networkErrorCount,
+      };
+    }
+
+    const page = await this.ensurePage(signal);
     const waitUntil = args.waitUntil ?? "domcontentloaded";
     let response: Response | null = null;
 
@@ -363,6 +486,48 @@ export class BrowserPageSession {
     signal: AbortSignal,
   ): Promise<z.infer<typeof BrowserAct.schema>> {
     signal.throwIfAborted();
+    await this.ensureBackend(signal);
+
+    if (this.surface) {
+      const surface = this.surface;
+      const beforeUrl = await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url);
+      const beforeConsoleId = this.consoleEntries.at(-1)?.id ?? 0;
+      const beforeNetworkId = this.networkEntries.at(-1)?.id ?? 0;
+      this.lastActDialog = null;
+      if (args.dialog) {
+        this.nextDialog = { action: args.dialog, text: args.dialogText };
+      }
+      try {
+        await this.withAbort(signal, () => actOnSurface(surface, args, this._status.viewport, signal));
+        await new Promise(resolve => setTimeout(resolve, 120));
+      } catch (error) {
+        if (error instanceof BrowserError) throw error;
+        throw new BrowserError("action_failed", error instanceof Error ? error.message : String(error));
+      } finally {
+        this.nextDialog = null;
+      }
+      const url = await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url);
+      const title = await evalOnSurface<string>(surface, "document.title").catch(() => this._status.title);
+      this.patchStatus({ url, title });
+      const newConsoleErrors = this.consoleEntries
+        .filter(entry => entry.id > beforeConsoleId && (entry.level === "error" || entry.level === "pageerror"))
+        .slice(-5)
+        .map(entry => entry.text);
+      const newNetworkErrors = this.networkEntries
+        .filter(entry => entry.id > beforeNetworkId && (entry.error !== null || (entry.status !== null && entry.status >= 400)))
+        .slice(-5)
+        .map(entry => `${entry.method} ${entry.error ?? entry.status} ${entry.url}`);
+      return {
+        action: args.action,
+        url,
+        title,
+        navigated: url !== beforeUrl,
+        dialog: this.lastActDialog,
+        newConsoleErrors,
+        newNetworkErrors,
+      };
+    }
+
     const page = await this.ensurePage(signal);
     const beforeUrl = page.url();
     const beforeConsoleId = this.consoleEntries.at(-1)?.id ?? 0;
@@ -483,6 +648,20 @@ export class BrowserPageSession {
 
   async evaluate(expression: string, signal: AbortSignal): Promise<{ url: string; value: string; truncated: boolean }> {
     signal.throwIfAborted();
+    await this.ensureBackend(signal);
+    if (this.surface) {
+      const surface = this.surface;
+      const result = await this.withAbort(signal, () =>
+        evalOnSurface<string>(surface, `(async () => {
+          const out = await (async () => (${expression}))();
+          if (out === undefined) return "undefined";
+          try { return JSON.stringify(out, null, 2); } catch { return String(out); }
+        })()`),
+      );
+      const clipped = clipText(String(result), 16_000);
+      const url = await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url);
+      return { url, value: clipped.content, truncated: clipped.truncated };
+    }
     const page = await this.ensurePage(signal);
     const result = await this.withAbort(signal, async () => {
       return page.evaluate(async (source: string) => {
@@ -512,6 +691,13 @@ export class BrowserPageSession {
     if (sizeChanged) {
       this.patchStatus({ viewport: clamped });
     }
+    if (this.surface) {
+      if (sizeChanged || dprChanged) {
+        await this.surface.setViewport({ width: clamped.width, height: clamped.height, dpr: nextDpr });
+      }
+      await this.syncStream(sizeChanged || dprChanged);
+      return;
+    }
     if (this.lease && !this.lease.page.isClosed()) {
       if (sizeChanged) {
         await this.lease.page.setViewportSize(clamped);
@@ -524,8 +710,18 @@ export class BrowserPageSession {
   }
 
   // -------------------------------------------------------------------------
-  // Internal lifecycle, CDP bindings & dual-tier streaming
+  // Internal lifecycle, CDP bindings & multi-tier streaming
   // -------------------------------------------------------------------------
+
+  private async ensureBackend(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (!this.surface && (!this.lease || this.lease.page.isClosed())) {
+      await this.start();
+    }
+    if (!this.surface && (!this.lease || this.lease.page.isClosed())) {
+      throw new BrowserError("page_unavailable", "The browser page could not be started.");
+    }
+  }
 
   private async ensurePage(signal: AbortSignal): Promise<Page> {
     signal.throwIfAborted();
@@ -546,7 +742,67 @@ export class BrowserPageSession {
           height: Math.max(160, Math.min(2160, activeViewer.height)),
         }
       : this._status.viewport;
+    if (activeViewer) {
+      this.dpr = Math.max(1, Math.min(2, activeViewer.dpr));
+    }
     this.patchStatus({ state: "starting", error: null, viewport: initialViewport });
+
+    // Tier 3: Prefer zero-copy host offscreen web surfaces on desktop when available.
+    if (this.shouldUseHostSurface()) {
+      const targetUrl = this._status.url || this.initialConfig.url;
+      const initialUrl = targetUrl && targetUrl !== "about:blank" ? normalizeUrl(targetUrl) : "about:blank";
+      let surface: WebSurface;
+      try {
+        // Bootstrap on about:blank so LiveSurface streaming starts BEFORE remote navigation paints.
+        surface = await this.webSurfaces.create({
+          partition: "shared",
+          url: "about:blank",
+          viewport: { width: initialViewport.width, height: initialViewport.height, dpr: this.dpr },
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const available = await this.isEngineAvailable();
+        this.patchStatus({ state: "error", error: message, engineAvailable: available });
+        throw error;
+      }
+
+      if (this.disposed) {
+        await surface.close().catch(() => {});
+        return;
+      }
+
+      this.surface = surface;
+      this.onAliveChanged(true);
+      this.surfaceUnsub = surface.onEvent(event => this.handleHostSurfaceEvent(event));
+
+      // Wire CDP diagnostics, dialog handling, and IME anchor tracking.
+      await surface.cdp("Runtime.enable").catch(() => {});
+      await surface.cdp("Network.enable").catch(() => {});
+      await surface.cdp("Page.enable").catch(() => {});
+      await surface.cdp("Runtime.addBinding", { name: IME_BINDING }).catch(() => {});
+      await surface.cdp("Page.addScriptToEvaluateOnNewDocument", { source: PAGE_INTERACTION_SCRIPT }).catch(() => {});
+      await surface.cdp("Runtime.evaluate", { expression: PAGE_INTERACTION_SCRIPT }).catch(() => {});
+
+      this.broadcastSurfaceId(surface.id);
+      await this.syncStream(true);
+
+      if (initialUrl !== "about:blank") {
+        this.patchStatus({ state: "navigating", url: initialUrl, error: null, engineAvailable: true });
+        try {
+          await surface.navigate(initialUrl);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.patchStatus({ state: "ready", error: message, engineAvailable: true });
+          return;
+        }
+      }
+
+      const url = await evalOnSurface<string>(surface, "location.href").catch(() => initialUrl);
+      const title = await evalOnSurface<string>(surface, "document.title").catch(() => "");
+      this.patchStatus({ state: "ready", url, title, error: null, engineAvailable: true });
+      return;
+    }
+
     let lease: PageLease;
     try {
       lease = await this.singleton.acquire(this.id, initialViewport, () => {
@@ -607,6 +863,150 @@ export class BrowserPageSession {
     await this.syncPageMetadata(page);
     this.patchStatus({ state: "ready", error: null, engineAvailable: true });
     await this.syncStream(true);
+  }
+
+  private handleHostSurfaceEvent(event: WebSurfaceEvent): void {
+    switch (event.kind) {
+      case "cursor":
+        if (event.cursor !== this.lastCursor) {
+          this.lastCursor = event.cursor;
+          for (const viewer of this.viewers.keys()) {
+            try { viewer.send({ type: "cursor", cursor: event.cursor }); } catch { /* closed */ }
+          }
+        }
+        return;
+      case "navigated":
+        this.patchStatus({ url: event.url, canGoBack: event.canGoBack, canGoForward: event.canGoForward });
+        return;
+      case "title":
+        this.patchStatus({ title: event.title });
+        return;
+      case "loading":
+        this.patchStatus({ state: event.loading ? "navigating" : "ready" });
+        return;
+      case "popup":
+        if (this.surface && event.url && event.url !== "about:blank") {
+          void this.surface.navigate(event.url).catch(() => {});
+        }
+        return;
+      case "frame":
+        for (const [viewer, state] of this.viewers.entries()) {
+          if (!state.active || state.liveSurface) continue;
+          try {
+            viewer.send({ type: "frame", data: event.data, width: event.width, height: event.height, sessionId: 0 });
+          } catch { /* closed */ }
+        }
+        return;
+      case "closed":
+        if (this.surface) {
+          this.surface = null;
+          this.surfaceUnsub?.();
+          this.surfaceUnsub = null;
+          this.hostStreamTarget = "none";
+          this.hostRequestMap.clear();
+          this.onAliveChanged(false);
+          this.broadcastSurfaceId(null);
+          if (!this.disposed) {
+            this.patchStatus({ state: "inactive", canGoBack: false, canGoForward: false });
+          }
+        }
+        return;
+      case "cdp":
+        this.handleHostCdpEvent(event.method, event.params);
+        return;
+    }
+  }
+
+  private handleHostCdpEvent(method: string, rawParams: unknown): void {
+    const params = (rawParams && typeof rawParams === "object" ? rawParams : {}) as Record<string, unknown>;
+    if (method === "Runtime.bindingCalled") {
+      if (typeof params.name === "string" && typeof params.payload === "string") {
+        this.handleRuntimeBinding(params.name, params.payload);
+      }
+      return;
+    }
+    if (method === "Page.javascriptDialogOpening") {
+      const dialogType = typeof params.type === "string" ? params.type : "alert";
+      const message = typeof params.message === "string" ? params.message : "";
+      const label = `[${dialogType}] ${message}`;
+      this.lastActDialog = label;
+      this.patchStatus({ lastDialog: label });
+      const policy = this.nextDialog;
+      this.nextDialog = null;
+      void this.surface?.cdp("Page.handleJavaScriptDialog", {
+        accept: policy?.action === "accept",
+        ...(policy?.text !== undefined ? { promptText: policy.text } : {}),
+      }).catch(() => {});
+      return;
+    }
+    if (method === "Runtime.consoleAPICalled") {
+      const type = typeof params.type === "string" ? params.type : "log";
+      const args = Array.isArray(params.args) ? params.args : [];
+      const text = args
+        .map(a => {
+          const item = a as { value?: unknown; description?: string; type?: string };
+          if (item.value !== undefined) return typeof item.value === "string" ? item.value : JSON.stringify(item.value);
+          return item.description ?? item.type ?? "";
+        })
+        .join(" ")
+        .slice(0, 2000);
+      this.pushConsole({ id: ++this.logSeq, timestamp: Date.now(), level: type, text, location: null });
+      return;
+    }
+    if (method === "Runtime.exceptionThrown") {
+      const details = params.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
+      const text = (details?.exception?.description || details?.text || "Uncaught exception").slice(0, 2000);
+      this.pushConsole({ id: ++this.logSeq, timestamp: Date.now(), level: "pageerror", text, location: null });
+      return;
+    }
+    if (method === "Network.requestWillBeSent") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const req = params.request as { method?: string; url?: string } | undefined;
+      if (!requestId || !req) return;
+      const id = ++this.logSeq;
+      this.hostRequestMap.set(requestId, { id, start: Date.now() });
+      if (this.hostRequestMap.size > MAX_LOG_ENTRIES * 2) {
+        const oldest = this.hostRequestMap.keys().next().value;
+        if (oldest) this.hostRequestMap.delete(oldest);
+      }
+      this.pushNetwork({
+        id,
+        timestamp: Date.now(),
+        method: req.method ?? "GET",
+        url: (req.url ?? "").slice(0, 2000),
+        resourceType: typeof params.type === "string" ? params.type.toLowerCase() : "other",
+        status: null,
+        ok: null,
+        error: null,
+        durationMs: null,
+      });
+      return;
+    }
+    if (method === "Network.responseReceived") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const info = this.hostRequestMap.get(requestId);
+      const res = params.response as { status?: number } | undefined;
+      if (!info || !res || typeof res.status !== "number") return;
+      const status = res.status;
+      this.updateNetwork(info.id, entry => ({
+        ...entry,
+        status,
+        ok: status >= 200 && status < 400,
+        durationMs: Date.now() - info.start,
+      }));
+      return;
+    }
+    if (method === "Network.loadingFailed") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const info = this.hostRequestMap.get(requestId);
+      if (!info) return;
+      this.updateNetwork(info.id, entry => ({
+        ...entry,
+        ok: false,
+        error: typeof params.errorText === "string" ? params.errorText : "failed",
+        durationMs: Date.now() - info.start,
+      }));
+    }
   }
 
   private handleRuntimeBinding(name: string, payload: string): void {
@@ -770,7 +1170,10 @@ export class BrowserPageSession {
         viewer.send({ type: "logs", console: this.consoleEntries, network: this.networkEntries });
         viewer.send({ type: "cursor", cursor: this.lastCursor });
         viewer.send({ type: "ime", ...this.lastIme });
-        if (this.lease && !this.lease.page.isClosed()) {
+        viewer.send({ type: "surface", surfaceId: this.surface?.id ?? null });
+        if (this.surface) {
+          await this.syncStream(true);
+        } else if (this.lease && !this.lease.page.isClosed()) {
           if (this.videoSpec) {
             this.replayGopToViewer(viewer);
             await this.lease.videoBridge?.requestKeyFrame(this.videoSpec.tabId);
@@ -788,10 +1191,13 @@ export class BrowserPageSession {
           dpr: Math.max(1, Math.min(2, message.dpr || 1)),
           active: message.active,
           codecs: message.codecs ?? prev?.codecs ?? [],
+          liveSurface: message.liveSurface ?? prev?.liveSurface ?? false,
           updatedAt: Date.now(),
         });
         await this.syncViewportFromViewers();
-        if (becameActive && this.videoSpec) {
+        if (becameActive && this.surface) {
+          viewer.send({ type: "surface", surfaceId: this.surface.id });
+        } else if (becameActive && this.videoSpec) {
           this.replayGopToViewer(viewer);
           await this.lease?.videoBridge?.requestKeyFrame(this.videoSpec.tabId);
         }
@@ -811,7 +1217,17 @@ export class BrowserPageSession {
       case "navigate": {
         const normalized = normalizeUrl(message.url);
         this.patchStatus({ url: normalized, error: null });
-        if (!this.lease || this.lease.page.isClosed()) {
+        if (this.surface) {
+          this.patchStatus({ state: "navigating", error: null });
+          try {
+            await this.surface.navigate(normalized);
+          } catch (error) {
+            this.patchStatus({ state: "ready", error: error instanceof Error ? error.message : String(error) });
+          }
+          const url = await evalOnSurface<string>(this.surface, "location.href").catch(() => normalized);
+          const title = await evalOnSurface<string>(this.surface, "document.title").catch(() => this._status.title);
+          this.patchStatus({ state: "ready", url, title });
+        } else if (!this.lease || this.lease.page.isClosed()) {
           await this.start();
         } else {
           this.patchStatus({ state: "navigating", error: null });
@@ -826,6 +1242,23 @@ export class BrowserPageSession {
         return;
       }
       case "nav": {
+        if (this.surface) {
+          if (message.action === "stop") {
+            await this.surface.stop().catch(() => {});
+            this.patchStatus({ state: "ready" });
+            return;
+          }
+          this.patchStatus({ state: "navigating", error: null });
+          try {
+            if (message.action === "back") await this.surface.goBack();
+            else if (message.action === "forward") await this.surface.goForward();
+            else await this.surface.reload();
+          } catch (error) {
+            this.patchStatus({ error: error instanceof Error ? error.message : String(error) });
+          }
+          this.patchStatus({ state: "ready" });
+          return;
+        }
         if (!this.lease || this.lease.page.isClosed()) return;
         const page = this.lease.page;
         if (message.action === "stop") {
@@ -846,6 +1279,20 @@ export class BrowserPageSession {
         return;
       }
       case "mouse": {
+        if (this.surface) {
+          await this.surface.sendMouse({
+            action: message.action,
+            x: message.x,
+            y: message.y,
+            button: message.button,
+            buttons: message.buttons,
+            clickCount: message.clickCount,
+            deltaX: message.deltaX,
+            deltaY: message.deltaY,
+            modifiers: message.modifiers,
+          }).catch(() => {});
+          return;
+        }
         if (!this.cdp || !this.lease || this.lease.page.isClosed()) return;
         const type =
           message.action === "move"
@@ -869,6 +1316,18 @@ export class BrowserPageSession {
         return;
       }
       case "key": {
+        if (this.surface) {
+          await this.surface.sendKey({
+            action: message.action,
+            key: message.key,
+            code: message.code,
+            text: message.text,
+            keyCode: message.keyCode,
+            modifiers: message.modifiers,
+            commands: message.commands,
+          }).catch(() => {});
+          return;
+        }
         if (!this.cdp || !this.lease || this.lease.page.isClosed()) return;
         if (message.action === "insert") {
           if (message.text) {
@@ -884,13 +1343,19 @@ export class BrowserPageSession {
           text: message.action === "down" ? message.text : undefined,
           unmodifiedText: message.action === "down" ? message.text : undefined,
           windowsVirtualKeyCode: message.keyCode,
-          nativeVirtualKeyCode: message.keyCode,
           modifiers: message.modifiers ?? 0,
           ...(message.action === "down" && message.commands?.length ? { commands: [...message.commands] } : {}),
         }).catch(() => {});
         return;
       }
       case "clipboard": {
+        if (this.surface) {
+          const text = await this.surface.edit(message.action).catch(() => "");
+          if (typeof text === "string" && text) {
+            try { viewer.send({ type: "clipboard", text }); } catch { /* closed */ }
+          }
+          return;
+        }
         if (!this.lease || this.lease.page.isClosed()) return;
         const text = await this.performClipboardAction(this.lease.page, message.action);
         if (text) {
@@ -986,6 +1451,24 @@ export class BrowserPageSession {
   }
 
   private async syncStream(forceRestart = false): Promise<void> {
+    if (this.surface) {
+      const activeViewers = [...this.viewers.values()].filter(v => v.active && v.width > 0 && v.height > 0);
+      if (activeViewers.length === 0) {
+        if (this.hostStreamTarget !== "none") {
+          this.hostStreamTarget = "none";
+          await this.surface.setStreaming(false).catch(() => {});
+        }
+        return;
+      }
+      const hasDesktop = activeViewers.some(v => v.liveSurface);
+      const hasRemote = activeViewers.some(v => !v.liveSurface);
+      const nextTarget: "desktop" | "encoded" | "both" = hasDesktop && hasRemote ? "both" : hasDesktop ? "desktop" : "encoded";
+      if (!forceRestart && this.hostStreamTarget === nextTarget) return;
+      this.hostStreamTarget = nextTarget;
+      await this.surface.setStreaming(true, { target: nextTarget, frameRate: 60 }).catch(() => {});
+      return;
+    }
+
     if (!this.lease || this.lease.page.isClosed()) {
       await this.stopAllStreams();
       return;
@@ -1166,6 +1649,10 @@ export class BrowserPageSession {
   }
 
   private async stopAllStreams(): Promise<void> {
+    if (this.surface && this.hostStreamTarget !== "none") {
+      this.hostStreamTarget = "none";
+      await this.surface.setStreaming(false).catch(() => {});
+    }
     await Promise.all([this.stopVideoStream(), this.stopScreencast()]);
   }
 
@@ -1331,6 +1818,12 @@ export class BrowserPageSession {
   private patchStatus(patch: Partial<BrowserStatus>): void {
     this._status = { ...this._status, ...patch };
     this.broadcastStatus();
+  }
+
+  private broadcastSurfaceId(surfaceId: string | null): void {
+    for (const viewer of this.viewers.keys()) {
+      try { viewer.send({ type: "surface", surfaceId }); } catch { /* closed */ }
+    }
   }
 
   private broadcastStatus(): void {

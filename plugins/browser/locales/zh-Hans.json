@@ -35,6 +35,7 @@
   "settings.title": "浏览器",
   "settings.summary": "管理共享 Chromium 引擎与持久化浏览数据。",
   "settings.engineTitle": "Chromium 引擎",
+  "settings.engineHostReady": "内置宿主 Chromium（零拷贝）",
   "settings.engineManagedReady": "已安装托管 Chromium",
   "settings.engineManagedMissing": "未安装托管 Chromium",
   "settings.engineActiveSource": "当前生效引擎：{source}",

@@ -114,7 +114,7 @@ export const inactiveBrowserStatus = (state: BrowserResourceState, engineAvailab
 });
 
 export type BrowserUp =
-  | { type: "viewer"; width: number; height: number; dpr: number; active: boolean; codecs?: readonly string[] }
+  | { type: "viewer"; width: number; height: number; dpr: number; active: boolean; codecs?: readonly string[]; liveSurface?: boolean }
   | { type: "ack"; sessionId: number }
   | { type: "keyframe" }
   | {
@@ -147,6 +147,7 @@ export type BrowserUp =
 
 export type BrowserDown =
   | { type: "status"; status: BrowserStatus }
+  | { type: "surface"; surfaceId: string | null }
   | {
       type: "video";
       codec: string;
@@ -197,7 +198,7 @@ export const engineStatusSchema = z.strictObject({
   managedPath: z.string().nullable(),
   managedBrowsersDir: z.string(),
   systemDetectedPath: z.string().nullable(),
-  activeSource: z.enum(["custom", "managed", "system", "none"]),
+  activeSource: z.enum(["host", "custom", "managed", "system", "none"]),
   activePath: z.string().nullable(),
   profileDir: z.string(),
   profileSizeBytes: z.number().nonnegative(),

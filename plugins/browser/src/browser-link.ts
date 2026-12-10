@@ -43,6 +43,7 @@ class BrowserLink {
   networkEntries: NetworkEntry[] = [];
   cursor = "default";
   ime: ImeAnchor = DEFAULT_IME;
+  surfaceId: string | null = null;
   end: ChannelEnd | null = null;
   lastFrame: BrowserFrame | null = null;
   gopChunks: BrowserVideoChunk[] = [];
@@ -78,8 +79,16 @@ class BrowserLink {
         this.gopChunks = [];
         this.cursor = "default";
         this.ime = DEFAULT_IME;
+        this.surfaceId = null;
       }
       this.notify();
+      return;
+    }
+    if (message.type === "surface") {
+      if (this.surfaceId !== message.surfaceId) {
+        this.surfaceId = message.surfaceId;
+        this.notify();
+      }
       return;
     }
     if (message.type === "logs") {
@@ -217,6 +226,7 @@ export function useBrowserLink(object: RendererObjectContext, initial: BrowserRe
   const networkEntries = useSyncExternalStore(current.subscribe, () => current.networkEntries);
   const cursor = useSyncExternalStore(current.subscribe, () => current.cursor);
   const ime = useSyncExternalStore(current.subscribe, () => current.ime);
+  const surfaceId = useSyncExternalStore(current.subscribe, () => current.surfaceId);
   const end = useSyncExternalStore(current.subscribe, () => current.end);
-  return { link: current, status, consoleEntries, networkEntries, cursor, ime, end };
+  return { link: current, status, consoleEntries, networkEntries, cursor, ime, surfaceId, end };
 }

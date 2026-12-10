@@ -183,9 +183,11 @@ export function BrowserSettingsPage() {
               engine ? (
                 <span className="flex flex-wrap items-center gap-2">
                   <StatusBadge tone={downloading ? "progress" : engine.activeSource === "none" ? "warning" : "success"}>
-                    {engine.managedInstalled
-                      ? i18n.formatMessage(messages["settings.engineManagedReady"])
-                      : i18n.formatMessage(messages["settings.engineManagedMissing"])}
+                    {engine.activeSource === "host"
+                      ? i18n.formatMessage(messages["settings.engineHostReady"])
+                      : engine.managedInstalled
+                        ? i18n.formatMessage(messages["settings.engineManagedReady"])
+                        : i18n.formatMessage(messages["settings.engineManagedMissing"])}
                   </StatusBadge>
                 </span>
               ) : (

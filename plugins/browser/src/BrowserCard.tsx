@@ -11,6 +11,7 @@ import { ArrowLeft, ArrowRight, Globe, Network, Play, Power, RotateCw, Settings,
 import {
   CardHeader,
   useI18n,
+  useRendererApplication,
   useRendererCalls,
   useRendererObject,
   useRendererSettings,
@@ -178,11 +179,13 @@ export function BrowserHeader({ data }: { data: BrowserResourceState }) {
 }
 
 export function BrowserCard({ data }: { data: BrowserResourceState }) {
+  const app = useRendererApplication();
   const object = useRendererObject();
   const calls = useRendererCalls();
   const settings = useRendererSettings();
   const i18n = useI18n();
-  const { link, status, cursor, ime, end } = useBrowserLink(object, data);
+  const { link, status, cursor, ime, surfaceId, end } = useBrowserLink(object, data);
+  const hasLiveSurface = Boolean(app.capabilities?.liveSurface && app.liveSurface);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -238,7 +241,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         lastDpr = dpr;
         codecsKey = nextCodecsKey;
         sentOnce = true;
-        link.send({ type: "viewer", width: w, height: h, dpr, active: true, codecs });
+        link.send({ type: "viewer", width: w, height: h, dpr, active: true, codecs, liveSurface: hasLiveSurface });
       };
 
       if (timer) clearTimeout(timer);
@@ -262,9 +265,24 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       disposed = true;
       if (timer) clearTimeout(timer);
       observer.disconnect();
-      link.send({ type: "viewer", width: 0, height: 0, dpr: 1, active: false });
+      link.send({ type: "viewer", width: 0, height: 0, dpr: 1, active: false, liveSurface: hasLiveSurface });
     };
-  }, [link]);
+  }, [link, hasLiveSurface]);
+
+  // Tier 3 renderer: zero-copy GPU LiveSurface VideoFrame subscription on desktop hosts.
+  useEffect(() => {
+    if (!surfaceId || !hasLiveSurface || !app.liveSurface) return;
+    const unsubscribe = app.liveSurface.subscribe(surfaceId, ({ frame, width, height }) => {
+      try {
+        drawSurfaceImage(frame, width, height);
+      } finally {
+        frame.close();
+      }
+    });
+    // Request a fresh paint frame so static pages immediately render even after card <-> island swaps.
+    link.send({ type: "refresh" });
+    return unsubscribe;
+  }, [app.liveSurface, hasLiveSurface, link, surfaceId]);
 
   const drawSurfaceImage = (source: CanvasImageSource, logicalW: number, logicalH: number) => {
     const canvas = canvasRef.current;
@@ -677,6 +695,10 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     }
 
     const commands = editCommandsForKey(event);
+    // Never forward bare Meta presses or OS-level Meta chords (e.g. macOS Cmd+Shift+4 screenshot, Cmd+Q/W/H)
+    // unless mapped to an explicit editing command above.
+    if (!commands && (event.key === "Meta" || event.key === "OS" || event.metaKey)) return;
+
     const printable = event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
     if (
       commands ||
@@ -709,6 +731,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     const primary = event.metaKey || event.ctrlKey;
     const lower = event.key.toLowerCase();
     if (primary && !event.altKey && (lower === "v" || lower === "c" || lower === "x")) return;
+    if (event.key === "Meta" || event.key === "OS" || event.metaKey) return;
     link.send({
       type: "key",
       action: "up",

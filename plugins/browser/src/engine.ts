@@ -74,7 +74,7 @@ function resolvePlaywrightCliPath(): string {
 }
 
 export interface ResolvedEngine {
-  source: "custom" | "managed" | "system";
+  source: "host" | "custom" | "managed" | "system";
   executablePath: string;
 }
 
@@ -126,6 +126,9 @@ export class BrowserEngineManager {
     const custom = settings.executablePath.trim();
     if (custom && (await exists(custom))) {
       return { source: "custom", executablePath: custom };
+    }
+    if (this.plugin.webSurfaces.available) {
+      return { source: "host", executablePath: "built-in" };
     }
     const managed = await this.managedExecutablePath();
     if (managed) {
@@ -234,6 +237,9 @@ export class BrowserEngineManager {
 
   async clearProfile(closeSharedContext: () => Promise<void>): Promise<EngineStatus> {
     await closeSharedContext();
+    if (this.plugin.webSurfaces.available) {
+      await this.plugin.webSurfaces.clearPartition("shared").catch(() => {});
+    }
     await rm(this.profileDir, { recursive: true, force: true });
     return this.publishStatus();
   }
