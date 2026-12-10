@@ -8,7 +8,7 @@ import {
   type MouseEvent,
   type WheelEvent,
 } from "react";
-import { ArrowLeft, ArrowRight, Play, Power, RotateCw, Settings, Square, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Globe, Network, Play, Power, RotateCw, Settings, Square, Terminal, Trash2 } from "lucide-react";
 import {
   CardHeader,
   useI18n,
@@ -18,6 +18,27 @@ import {
   type CardStatusTone,
 } from "@asterism-app/sdk/renderer";
 import {
+  Alert,
+  AlertDescription,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  Badge,
+  Button,
+  EmptyState,
+  IconButton,
+  Input,
+  ScrollArea,
+  StatefulButton,
+  cn,
+  commonMessages,
+} from "@asterism-app/sdk/ui";
+import {
   ClearBrowserLogs,
   CloseBrowser,
   StartBrowser,
@@ -26,7 +47,6 @@ import {
 } from "./contract.ts";
 import { messages, namespace } from "./messages.ts";
 import { useBrowserLink, type BrowserFrame } from "./browser-link.ts";
-import styles from "./renderer.module.css";
 
 const STATE_TONES: Record<BrowserState, CardStatusTone> = {
   inactive: "neutral",
@@ -52,45 +72,54 @@ export function BrowserHeader({ data }: { data: BrowserResourceState }) {
   const settings = useRendererSettings();
   const i18n = useI18n();
   const { status } = useBrowserLink(object, data);
+  const [confirming, setConfirming] = useState(false);
   const [closing, setClosing] = useState(false);
 
   const close = () => {
     setClosing(true);
     void calls.invoke(CloseBrowser, {}, { object: object.ref })
       .catch(error => console.error("Browser close failed.", error))
-      .finally(() => setClosing(false));
+      .finally(() => { setClosing(false); setConfirming(false); });
   };
 
   return (
     <CardHeader
-      status={{
+      status={status.state === "inactive" ? undefined : {
         tone: STATE_TONES[status.state],
         label: i18n.formatMessage(messages[`state.${status.state}`]),
       }}
-      summary={<bdi className="type-code">{status.url || data.url}</bdi>}
+      summary={<bdi className="font-mono">{status.url || data.url}</bdi>}
       actions={
         <>
-          <button
-            type="button"
-            className={styles.iconBtn}
-            title={i18n.formatMessage(messages["card.settings"])}
-            aria-label={i18n.formatMessage(messages["card.settings"])}
+          <IconButton
+            label={i18n.formatMessage(messages["card.settings"])}
             onClick={() => settings.open(namespace.id, "browser")}
           >
-            <Settings size={14} />
-          </button>
+            <Settings />
+          </IconButton>
           {status.state !== "inactive" && (
-            <button
-              type="button"
-              className={styles.iconBtn}
-              title={i18n.formatMessage(messages["card.close"])}
-              aria-label={i18n.formatMessage(messages["card.close"])}
+            <IconButton
+              label={i18n.formatMessage(messages["card.close"])}
               disabled={closing}
-              onClick={close}
+              onClick={() => setConfirming(true)}
             >
-              <Power size={14} />
-            </button>
+              <Power />
+            </IconButton>
           )}
+          <AlertDialog open={confirming} onOpenChange={open => { if (!open && !closing) setConfirming(false); }}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{i18n.formatMessage(messages["card.close"])}</AlertDialogTitle>
+                <AlertDialogDescription>{i18n.formatMessage(messages["warning.active"])}</AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel disabled={closing}>{i18n.formatMessage(commonMessages.cancel)}</AlertDialogCancel>
+                <AlertDialogAction variant="destructive" disabled={closing} onClick={event => { event.preventDefault(); close(); }}>
+                  {i18n.formatMessage(messages["card.close"])}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         </>
       }
     />
@@ -317,7 +346,6 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     event.stopPropagation();
     if (status.state === "inactive" || status.state === "starting") return;
     if (composingRef.current || event.nativeEvent.isComposing || event.key === "Process") return;
-    // Allow native paste event to fire on the hidden input so host clipboard text is inserted seamlessly.
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "v") return;
     const printable = event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
     if (
@@ -361,42 +389,36 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
   const errorText = end ? end.message ?? end.reason : localError ?? status.error;
 
   return (
-    <div className={styles.card}>
-      <div className={`nodrag nopan ${styles.toolbar}`} onKeyDown={e => e.stopPropagation()}>
-        <button
-          type="button"
-          className={styles.iconBtn}
+    <div className="flex min-h-0 flex-1 flex-col bg-card text-foreground">
+      <div className="nodrag nopan flex shrink-0 items-center gap-1 border-b bg-card-shell px-2 py-1.5" onKeyDown={e => e.stopPropagation()}>
+        <IconButton
+          size="icon-xs"
           disabled={!isAlive || !status.canGoBack}
-          title={i18n.formatMessage(messages["card.back"])}
-          aria-label={i18n.formatMessage(messages["card.back"])}
+          label={i18n.formatMessage(messages["card.back"])}
           onClick={() => link.send({ type: "nav", action: "back" })}
         >
-          <ArrowLeft size={14} />
-        </button>
-        <button
-          type="button"
-          className={styles.iconBtn}
+          <ArrowLeft />
+        </IconButton>
+        <IconButton
+          size="icon-xs"
           disabled={!isAlive || !status.canGoForward}
-          title={i18n.formatMessage(messages["card.forward"])}
-          aria-label={i18n.formatMessage(messages["card.forward"])}
+          label={i18n.formatMessage(messages["card.forward"])}
           onClick={() => link.send({ type: "nav", action: "forward" })}
         >
-          <ArrowRight size={14} />
-        </button>
-        <button
-          type="button"
-          className={styles.iconBtn}
+          <ArrowRight />
+        </IconButton>
+        <IconButton
+          size="icon-xs"
           disabled={!isAlive}
-          title={i18n.formatMessage(status.state === "navigating" ? messages["card.stop"] : messages["card.reload"])}
-          aria-label={i18n.formatMessage(status.state === "navigating" ? messages["card.stop"] : messages["card.reload"])}
+          label={i18n.formatMessage(status.state === "navigating" ? messages["card.stop"] : messages["card.reload"])}
           onClick={() => link.send({ type: "nav", action: status.state === "navigating" ? "stop" : "reload" })}
         >
-          {status.state === "navigating" ? <Square size={12} /> : <RotateCw size={13} />}
-        </button>
+          {status.state === "navigating" ? <Square /> : <RotateCw />}
+        </IconButton>
 
-        <form className={styles.urlForm} onSubmit={handleUrlSubmit}>
-          <input
-            className={styles.urlInput}
+        <form className="flex min-w-0 flex-1" onSubmit={handleUrlSubmit}>
+          <Input
+            className="h-7 bg-background px-2 font-mono text-xs md:text-xs"
             value={urlDraft}
             spellCheck={false}
             placeholder={i18n.formatMessage(messages["card.urlPlaceholder"])}
@@ -409,14 +431,14 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
 
       <div
         ref={stageRef}
-        className={`nodrag nopan ${styles.stage}`}
+        className="nodrag nopan relative min-h-0 flex-1 overflow-hidden bg-white outline-none select-none"
         tabIndex={0}
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
       >
         <input
           ref={imeRef}
-          className={styles.imeInput}
+          className="pointer-events-none absolute top-0 left-0 size-px opacity-0"
           aria-hidden="true"
           tabIndex={-1}
           onKeyDown={handleKeyDown}
@@ -432,7 +454,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         />
         <canvas
           ref={canvasRef}
-          className={styles.canvas}
+          className="absolute inset-0 block size-full bg-white"
           onMouseMove={e => handleMouse("move", e)}
           onMouseDown={e => handleMouse("down", e)}
           onMouseUp={e => handleMouse("up", e)}
@@ -441,41 +463,56 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         />
 
         {(status.state === "inactive" || status.state === "starting" || status.state === "error") && (
-          <div className={styles.overlay}>
-            <p className={styles.overlayTitle}>{status.url || data.url}</p>
-            <p className={styles.overlayHint}>
-              {status.state === "starting"
-                ? i18n.formatMessage(messages["card.starting"])
-                : !status.engineAvailable
-                  ? i18n.formatMessage(messages["card.noEngineHint"])
-                  : i18n.formatMessage(messages["card.inactiveHint"])}
-            </p>
-            <div className={styles.actionsRow}>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary}`}
-                disabled={starting || status.state === "starting" || !object.view.ready || !!end}
-                onClick={() => { void handleStart(); }}
-              >
-                <Play size={13} />
-                {i18n.formatMessage(messages["card.start"])}
-              </button>
-              {!status.engineAvailable && (
-                <button
-                  type="button"
-                  className={styles.btn}
-                  onClick={() => settings.open(namespace.id, "browser")}
-                >
-                  <Settings size={13} />
-                  {i18n.formatMessage(messages["card.openSettings"])}
-                </button>
-              )}
-            </div>
+          <div className="absolute inset-0 flex items-center justify-center bg-card-shell p-5">
+            <EmptyState
+              icon={<Globe />}
+              label={
+                <span className="flex flex-col gap-1">
+                  <span className="font-mono text-xs text-foreground break-all">{status.url || data.url}</span>
+                  <span>
+                    {status.state === "starting"
+                      ? i18n.formatMessage(messages["card.starting"])
+                      : !status.engineAvailable
+                        ? i18n.formatMessage(messages["card.noEngineHint"])
+                        : i18n.formatMessage(messages["card.inactiveHint"])}
+                  </span>
+                </span>
+              }
+              action={
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <StatefulButton
+                    type="button"
+                    size="sm"
+                    busy={starting || status.state === "starting"}
+                    disabled={!object.view.ready || !!end}
+                    onClick={() => { void handleStart(); }}
+                  >
+                    <Play />
+                    {i18n.formatMessage(messages["card.start"])}
+                  </StatefulButton>
+                  {!status.engineAvailable && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => settings.open(namespace.id, "browser")}
+                    >
+                      <Settings />
+                      {i18n.formatMessage(messages["card.openSettings"])}
+                    </Button>
+                  )}
+                </div>
+              }
+            />
           </div>
         )}
       </div>
 
-      {errorText && <div className={styles.errorBar}>{errorText}</div>}
+      {errorText && (
+        <Alert variant="destructive" className="shrink-0 rounded-none border-0 border-t px-3 py-2 text-xs">
+          <AlertDescription className="text-xs break-words">{errorText}</AlertDescription>
+        </Alert>
+      )}
     </div>
   );
 }
@@ -487,37 +524,50 @@ export function BrowserConsolePanel({ data }: { data: BrowserResourceState }) {
   const { consoleEntries } = useBrowserLink(object, data);
 
   return (
-    <div className={styles.panel}>
-      <div className={styles.panelHeader}>
-        <span>{i18n.formatMessage(messages["panel.console"])} ({consoleEntries.length})</span>
-        <button
-          type="button"
-          className={styles.iconBtn}
-          title={i18n.formatMessage(messages["panel.clear"])}
+    <div className="flex h-full min-h-0 flex-col bg-card text-foreground">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5">
+        <span className="type-label tabular-nums">
+          {i18n.formatMessage(messages["panel.console"])} ({consoleEntries.length})
+        </span>
+        <IconButton
+          size="icon-xs"
+          label={i18n.formatMessage(messages["panel.clear"])}
+          disabled={consoleEntries.length === 0}
           onClick={() => { void calls.invoke(ClearBrowserLogs, { kind: "console" }, { object: object.ref }); }}
         >
-          <Trash2 size={13} />
-        </button>
+          <Trash2 />
+        </IconButton>
       </div>
-      <div className={styles.panelList}>
-        {consoleEntries.length === 0 ? (
-          <p className={styles.panelEmpty}>{i18n.formatMessage(messages["panel.emptyConsole"])}</p>
-        ) : (
-          consoleEntries.map(entry => {
-            const isErr = entry.level === "error" || entry.level === "pageerror";
-            const isWarn = entry.level === "warning";
-            return (
-              <div
-                key={entry.id}
-                className={`${styles.logRow} ${isErr ? styles.logError : isWarn ? styles.logWarn : ""}`}
-              >
-                <span className={styles.logLevel}>{entry.level}</span>
-                <span>{entry.text}</span>
-              </div>
-            );
-          })
-        )}
-      </div>
+      {consoleEntries.length === 0 ? (
+        <EmptyState className="flex-1 p-4" icon={<Terminal />} label={i18n.formatMessage(messages["panel.emptyConsole"])} />
+      ) : (
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="divide-y font-mono text-xs">
+            {consoleEntries.map(entry => {
+              const isErr = entry.level === "error" || entry.level === "pageerror";
+              const isWarn = entry.level === "warning";
+              return (
+                <div
+                  key={entry.id}
+                  className={cn(
+                    "flex items-baseline gap-2 px-3 py-1.5 break-words",
+                    isErr && "bg-destructive-surface text-destructive",
+                    isWarn && "text-warning",
+                  )}
+                >
+                  <Badge
+                    variant={isErr ? "destructive" : isWarn ? "warning" : "secondary"}
+                    className="shrink-0 px-1.5 py-0 text-[10px] uppercase"
+                  >
+                    {entry.level}
+                  </Badge>
+                  <span className="min-w-0 flex-1">{entry.text}</span>
+                </div>
+              );
+            })}
+          </div>
+        </ScrollArea>
+      )}
     </div>
   );
 }
@@ -529,35 +579,52 @@ export function BrowserNetworkPanel({ data }: { data: BrowserResourceState }) {
   const { networkEntries } = useBrowserLink(object, data);
 
   return (
-    <div className={styles.panel}>
-      <div className={styles.panelHeader}>
-        <span>{i18n.formatMessage(messages["panel.network"])} ({networkEntries.length})</span>
-        <button
-          type="button"
-          className={styles.iconBtn}
-          title={i18n.formatMessage(messages["panel.clear"])}
+    <div className="flex h-full min-h-0 flex-col bg-card text-foreground">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5">
+        <span className="type-label tabular-nums">
+          {i18n.formatMessage(messages["panel.network"])} ({networkEntries.length})
+        </span>
+        <IconButton
+          size="icon-xs"
+          label={i18n.formatMessage(messages["panel.clear"])}
+          disabled={networkEntries.length === 0}
           onClick={() => { void calls.invoke(ClearBrowserLogs, { kind: "network" }, { object: object.ref }); }}
         >
-          <Trash2 size={13} />
-        </button>
+          <Trash2 />
+        </IconButton>
       </div>
-      <div className={styles.panelList}>
-        {networkEntries.length === 0 ? (
-          <p className={styles.panelEmpty}>{i18n.formatMessage(messages["panel.emptyNetwork"])}</p>
-        ) : (
-          networkEntries.map(entry => {
-            const failed = entry.error !== null || (entry.status !== null && entry.status >= 400);
-            const badge = entry.error ? "ERR" : entry.status !== null ? String(entry.status) : "...";
-            return (
-              <div key={entry.id} className={`${styles.logRow} ${failed ? styles.logError : ""}`}>
-                <span className={styles.logLevel}>{entry.method} {badge}</span>
-                <span>{entry.url}</span>
-                {entry.durationMs !== null && <span className={styles.statusBadge}>{entry.durationMs}ms</span>}
-              </div>
-            );
-          })
-        )}
-      </div>
+      {networkEntries.length === 0 ? (
+        <EmptyState className="flex-1 p-4" icon={<Network />} label={i18n.formatMessage(messages["panel.emptyNetwork"])} />
+      ) : (
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="divide-y font-mono text-xs">
+            {networkEntries.map(entry => {
+              const failed = entry.error !== null || (entry.status !== null && entry.status >= 400);
+              const badge = entry.error ? "ERR" : entry.status !== null ? String(entry.status) : "…";
+              return (
+                <div
+                  key={entry.id}
+                  className={cn(
+                    "flex items-baseline gap-2 px-3 py-1.5 break-words",
+                    failed && "bg-destructive-surface text-destructive",
+                  )}
+                >
+                  <Badge
+                    variant={failed ? "destructive" : "secondary"}
+                    className="shrink-0 px-1.5 py-0 text-[10px] tabular-nums"
+                  >
+                    {entry.method} {badge}
+                  </Badge>
+                  <span className="min-w-0 flex-1">{entry.url}</span>
+                  {entry.durationMs !== null && (
+                    <span className="type-caption shrink-0 font-mono tabular-nums">{entry.durationMs}ms</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </ScrollArea>
+      )}
     </div>
   );
 }

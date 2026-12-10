@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Download, RotateCcw, Trash2, X } from "lucide-react";
 import {
   useI18n,
@@ -6,6 +6,35 @@ import {
   useRendererConfiguration,
   useRendererEvents,
 } from "@asterism-app/sdk/renderer";
+import {
+  Alert,
+  AlertDescription,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  Button,
+  Field,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+  Input,
+  Item,
+  ItemContent,
+  NumberInput,
+  Progress,
+  SettingsGroup,
+  SettingsRow,
+  SettingsSection,
+  Spinner,
+  StatefulButton,
+  StatusBadge,
+  Switch,
+} from "@asterism-app/sdk/ui";
 import {
   BrowserSettingsConfig,
   CancelInstallChromium,
@@ -19,10 +48,10 @@ import {
 } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { formatBytes } from "./url.ts";
-import styles from "./renderer.module.css";
 
 export function BrowserSettingsPage() {
   const i18n = useI18n();
+  const id = useId();
   const calls = useRendererCalls();
   const events = useRendererEvents();
   const config = useRendererConfiguration(BrowserSettingsConfig);
@@ -30,7 +59,7 @@ export function BrowserSettingsPage() {
   const [draft, setDraft] = useState<BrowserSettings>(config.value);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [savedFlag, setSavedFlag] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -57,7 +86,6 @@ export function BrowserSettingsPage() {
   const runAction = async (work: () => Promise<void>) => {
     setBusy(true);
     setError(null);
-    setSavedFlag(false);
     try {
       await work();
     } catch (err) {
@@ -67,7 +95,10 @@ export function BrowserSettingsPage() {
     }
   };
 
+  const dirty = JSON.stringify(draft) !== JSON.stringify(config.value);
+
   const handleSave = () => {
+    setSaving(true);
     void runAction(async () => {
       await config.save({
         ...draft,
@@ -80,8 +111,7 @@ export function BrowserSettingsPage() {
       });
       const updated = await calls.invoke(GetEngineStatus, {}, {});
       setEngine(updated);
-      setSavedFlag(true);
-    });
+    }).finally(() => setSaving(false));
   };
 
   const handleReset = () => {
@@ -127,226 +157,238 @@ export function BrowserSettingsPage() {
     : null;
 
   return (
-    <div className={styles.settings}>
-      <section className={styles.section}>
-        <h3 className={styles.sectionTitle}>{i18n.formatMessage(messages["settings.engineTitle"])}</h3>
-        <p className={styles.hint}>
-          {engine
-            ? engine.managedInstalled
-              ? i18n.formatMessage(messages["settings.engineManagedReady"])
-              : i18n.formatMessage(messages["settings.engineManagedMissing"])
-            : "..."}
-        </p>
-        {engine && (
-          <p className={styles.kv}>
-            {engine.activeSource === "none"
-              ? i18n.formatMessage(messages["settings.engineNone"])
-              : `${i18n.formatMessage(messages["settings.engineActiveSource"], { source: engine.activeSource })} (${engine.activePath})`}
-          </p>
-        )}
+    <div className="flex flex-col gap-6 pb-6">
+      <SettingsSection
+        title={i18n.formatMessage(messages["settings.engineTitle"])}
+        action={
+          <div className="flex items-center gap-2">
+            {downloading ? (
+              <Button type="button" variant="outline" size="sm" onClick={handleCancelInstall}>
+                <X />
+                {i18n.formatMessage(messages["settings.cancelInstall"])}
+              </Button>
+            ) : (
+              <StatefulButton type="button" size="sm" busy={busy && !saving} onClick={handleInstall}>
+                <Download />
+                {i18n.formatMessage(engine?.managedInstalled ? messages["settings.reinstall"] : messages["settings.install"])}
+              </StatefulButton>
+            )}
+            {engine?.managedInstalled && !downloading && (
+              <Button type="button" variant="destructive" size="sm" disabled={busy} onClick={handleRemoveManaged}>
+                <Trash2 />
+                {i18n.formatMessage(messages["settings.removeManaged"])}
+              </Button>
+            )}
+          </div>
+        }
+      >
+        <SettingsGroup>
+          <SettingsRow
+            label={
+              engine ? (
+                <span className="flex flex-wrap items-center gap-2">
+                  <StatusBadge tone={downloading ? "progress" : engine.activeSource === "none" ? "warning" : "success"}>
+                    {engine.managedInstalled
+                      ? i18n.formatMessage(messages["settings.engineManagedReady"])
+                      : i18n.formatMessage(messages["settings.engineManagedMissing"])}
+                  </StatusBadge>
+                </span>
+              ) : (
+                <span className="type-caption flex items-center gap-2"><Spinner /></span>
+              )
+            }
+            hint={
+              engine && (
+                <span className="font-mono text-xs break-all">
+                  {engine.activeSource === "none"
+                    ? i18n.formatMessage(messages["settings.engineNone"])
+                    : `${i18n.formatMessage(messages["settings.engineActiveSource"], { source: engine.activeSource })} (${engine.activePath})`}
+                </span>
+              )
+            }
+          >
+            {null}
+          </SettingsRow>
 
-        {downloading && (
-          <>
-            <div className={styles.progressTrack}>
-              <div className={styles.progressFill} style={{ width: `${progressPct ?? 15}%` }} />
-            </div>
-            <p className={styles.kv}>
-              {engine?.install.message || i18n.formatMessage(messages["settings.downloading"])}
-              {progressPct !== null ? ` (${progressPct}%)` : ""}
-            </p>
-          </>
-        )}
+          {downloading && (
+            <Item>
+              <ItemContent className="gap-2">
+                <Progress value={progressPct ?? 15} />
+                <p className="type-caption font-mono tabular-nums">
+                  {engine?.install.message || i18n.formatMessage(messages["settings.downloading"])}
+                  {progressPct !== null ? ` (${progressPct}%)` : ""}
+                </p>
+              </ItemContent>
+            </Item>
+          )}
+
+          <Item>
+            <ItemContent>
+              <FieldGroup className="gap-4">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-mirror`}>{i18n.formatMessage(messages["settings.mirror"])}</FieldLabel>
+                  <Input
+                    id={`${id}-mirror`}
+                    value={draft.downloadMirror}
+                    spellCheck={false}
+                    placeholder="https://npmmirror.com/mirrors/playwright"
+                    onChange={e => setDraft(prev => ({ ...prev, downloadMirror: e.target.value }))}
+                  />
+                  <FieldDescription>{i18n.formatMessage(messages["settings.mirrorHint"])}</FieldDescription>
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-exec`}>{i18n.formatMessage(messages["settings.executablePath"])}</FieldLabel>
+                  <Input
+                    id={`${id}-exec`}
+                    value={draft.executablePath}
+                    spellCheck={false}
+                    placeholder={engine?.systemDetectedPath ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
+                    onChange={e => setDraft(prev => ({ ...prev, executablePath: e.target.value }))}
+                  />
+                  <FieldDescription>{i18n.formatMessage(messages["settings.executableHint"])}</FieldDescription>
+                </Field>
+              </FieldGroup>
+            </ItemContent>
+          </Item>
+
+          <SettingsRow label={i18n.formatMessage(messages["settings.systemFallback"])}>
+            <Switch
+              checked={draft.useSystemChromeFallback}
+              aria-label={i18n.formatMessage(messages["settings.systemFallback"])}
+              onCheckedChange={checked => setDraft(prev => ({ ...prev, useSystemChromeFallback: checked }))}
+            />
+          </SettingsRow>
+
+          <SettingsRow label={i18n.formatMessage(messages["settings.headless"])}>
+            <Switch
+              checked={draft.headless}
+              aria-label={i18n.formatMessage(messages["settings.headless"])}
+              onCheckedChange={checked => setDraft(prev => ({ ...prev, headless: checked }))}
+            />
+          </SettingsRow>
+        </SettingsGroup>
 
         {engine?.install.error && (
-          <p className={styles.errorBar}>{engine.install.error}</p>
+          <Alert variant="destructive" className="mt-3">
+            <AlertDescription>{engine.install.error}</AlertDescription>
+          </Alert>
         )}
+      </SettingsSection>
 
-        <div className={styles.row}>
-          {downloading ? (
-            <button type="button" className={styles.btn} onClick={handleCancelInstall}>
-              <X size={13} />
-              {i18n.formatMessage(messages["settings.cancelInstall"])}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={`${styles.btn} ${styles.btnPrimary}`}
-              disabled={busy}
-              onClick={handleInstall}
-            >
-              <Download size={13} />
-              {i18n.formatMessage(engine?.managedInstalled ? messages["settings.reinstall"] : messages["settings.install"])}
-            </button>
-          )}
-
-          {engine?.managedInstalled && !downloading && (
-            <button
-              type="button"
-              className={`${styles.btn} ${styles.btnDanger}`}
-              disabled={busy}
-              onClick={handleRemoveManaged}
-            >
-              <Trash2 size={13} />
-              {i18n.formatMessage(messages["settings.removeManaged"])}
-            </button>
-          )}
-        </div>
-
-        <div className={styles.field}>
-          <label className={styles.label} htmlFor="browser-mirror">
-            {i18n.formatMessage(messages["settings.mirror"])}
-          </label>
-          <input
-            id="browser-mirror"
-            className={styles.input}
-            value={draft.downloadMirror}
-            spellCheck={false}
-            placeholder="https://npmmirror.com/mirrors/playwright"
-            onChange={e => setDraft(prev => ({ ...prev, downloadMirror: e.target.value }))}
-          />
-          <p className={styles.hint}>{i18n.formatMessage(messages["settings.mirrorHint"])}</p>
-        </div>
-
-        <div className={styles.field}>
-          <label className={styles.label} htmlFor="browser-exec">
-            {i18n.formatMessage(messages["settings.executablePath"])}
-          </label>
-          <input
-            id="browser-exec"
-            className={styles.input}
-            value={draft.executablePath}
-            spellCheck={false}
-            placeholder={engine?.systemDetectedPath ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
-            onChange={e => setDraft(prev => ({ ...prev, executablePath: e.target.value }))}
-          />
-          <p className={styles.hint}>{i18n.formatMessage(messages["settings.executableHint"])}</p>
-        </div>
-
-        <label className={styles.checkboxRow}>
-          <input
-            type="checkbox"
-            checked={draft.useSystemChromeFallback}
-            onChange={e => setDraft(prev => ({ ...prev, useSystemChromeFallback: e.target.checked }))}
-          />
-          <span>{i18n.formatMessage(messages["settings.systemFallback"])}</span>
-        </label>
-
-        <label className={styles.checkboxRow}>
-          <input
-            type="checkbox"
-            checked={draft.headless}
-            onChange={e => setDraft(prev => ({ ...prev, headless: e.target.checked }))}
-          />
-          <span>{i18n.formatMessage(messages["settings.headless"])}</span>
-        </label>
-      </section>
-
-      <section className={styles.section}>
-        <h3 className={styles.sectionTitle}>{i18n.formatMessage(messages["settings.viewportTitle"])}</h3>
-        <div className={styles.grid2}>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="browser-vw">{i18n.formatMessage(messages["settings.width"])}</label>
-            <input
-              id="browser-vw"
-              type="number"
+      <SettingsSection title={i18n.formatMessage(messages["settings.viewportTitle"])}>
+        <SettingsGroup>
+          <SettingsRow label={i18n.formatMessage(messages["settings.width"])}>
+            <NumberInput
+              value={draft.defaultViewport.width}
+              defaultValue={1280}
               min={200}
               max={3840}
-              className={styles.input}
-              value={draft.defaultViewport.width}
-              onChange={e => setDraft(prev => ({
+              step={10}
+              precision={0}
+              unit="px"
+              locale={i18n.locale}
+              label={i18n.formatMessage(messages["settings.width"])}
+              resetLabel={i18n.formatMessage(messages["settings.reset"])}
+              onValueChange={value => setDraft(prev => ({
                 ...prev,
-                defaultViewport: { ...prev.defaultViewport, width: Number(e.target.value) || 1280 },
+                defaultViewport: { ...prev.defaultViewport, width: value ?? 1280 },
               }))}
             />
-          </div>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="browser-vh">{i18n.formatMessage(messages["settings.height"])}</label>
-            <input
-              id="browser-vh"
-              type="number"
+          </SettingsRow>
+          <SettingsRow label={i18n.formatMessage(messages["settings.height"])}>
+            <NumberInput
+              value={draft.defaultViewport.height}
+              defaultValue={720}
               min={160}
               max={2160}
-              className={styles.input}
-              value={draft.defaultViewport.height}
-              onChange={e => setDraft(prev => ({
+              step={10}
+              precision={0}
+              unit="px"
+              locale={i18n.locale}
+              label={i18n.formatMessage(messages["settings.height"])}
+              resetLabel={i18n.formatMessage(messages["settings.reset"])}
+              onValueChange={value => setDraft(prev => ({
                 ...prev,
-                defaultViewport: { ...prev.defaultViewport, height: Number(e.target.value) || 720 },
+                defaultViewport: { ...prev.defaultViewport, height: value ?? 720 },
               }))}
             />
-          </div>
-        </div>
-      </section>
+          </SettingsRow>
+        </SettingsGroup>
+      </SettingsSection>
 
-      <section className={styles.section}>
-        <h3 className={styles.sectionTitle}>{i18n.formatMessage(messages["settings.profileTitle"])}</h3>
-        <p className={styles.hint}>{i18n.formatMessage(messages["settings.profileHint"])}</p>
-        {engine && (
-          <>
-            <p className={styles.kv}>{engine.profileDir}</p>
-            <p className={styles.hint}>
-              {i18n.formatMessage(messages["settings.profileStats"], {
+      <SettingsSection
+        title={i18n.formatMessage(messages["settings.profileTitle"])}
+        hint={i18n.formatMessage(messages["settings.profileHint"])}
+      >
+        <SettingsGroup>
+          <SettingsRow
+            label={
+              engine ? (
+                <span className="font-mono text-xs font-normal break-all">{engine.profileDir}</span>
+              ) : (
+                <span className="type-caption flex items-center gap-2"><Spinner /></span>
+              )
+            }
+            hint={
+              engine && i18n.formatMessage(messages["settings.profileStats"], {
                 leases: engine.activeLeases,
                 size: formatBytes(engine.profileSizeBytes),
-              })}
-            </p>
-          </>
-        )}
-        <div className={styles.row}>
-          {confirmClear ? (
-            <>
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnDanger}`}
-                disabled={busy}
-                onClick={handleClearProfile}
-              >
-                <Trash2 size={13} />
-                {i18n.formatMessage(messages["settings.clearProfileConfirm"])}
-              </button>
-              <button
-                type="button"
-                className={styles.btn}
-                disabled={busy}
-                onClick={() => setConfirmClear(false)}
-              >
-                {i18n.formatMessage(messages["creation.cancel"])}
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              className={`${styles.btn} ${styles.btnDanger}`}
-              disabled={busy}
-              onClick={() => setConfirmClear(true)}
-            >
-              <Trash2 size={13} />
+              })
+            }
+          >
+            <Button type="button" variant="destructive" size="sm" disabled={busy} onClick={() => setConfirmClear(true)}>
+              <Trash2 />
               {i18n.formatMessage(messages["settings.clearProfile"])}
-            </button>
-          )}
-        </div>
-      </section>
+            </Button>
+          </SettingsRow>
+        </SettingsGroup>
 
-      {error && <div className={styles.errorBar}>{error}</div>}
+        <AlertDialog open={confirmClear} onOpenChange={open => { if (!open && !busy) setConfirmClear(false); }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{i18n.formatMessage(messages["settings.clearProfile"])}</AlertDialogTitle>
+              <AlertDialogDescription>{i18n.formatMessage(messages["settings.profileHint"])}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={busy}>{i18n.formatMessage(messages["creation.cancel"])}</AlertDialogCancel>
+              <AlertDialogAction variant="destructive" disabled={busy} onClick={event => { event.preventDefault(); handleClearProfile(); }}>
+                {i18n.formatMessage(messages["settings.clearProfileConfirm"])}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </SettingsSection>
 
-      <div className={styles.row}>
-        <button
+      {error && (
+        <Alert variant="destructive">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <StatefulButton
           type="button"
-          className={`${styles.btn} ${styles.btnPrimary}`}
-          disabled={!config.ready || busy}
+          size="sm"
+          busy={saving}
+          showSuccess
+          failed={error !== null}
+          interrupt={dirty}
+          disabled={!config.ready || busy || !dirty}
+          successLabel={i18n.formatMessage(messages["settings.saved"])}
           onClick={handleSave}
         >
           {i18n.formatMessage(messages["settings.save"])}
-        </button>
-        <button
+        </StatefulButton>
+        <Button
           type="button"
-          className={styles.btn}
+          variant="outline"
+          size="sm"
           disabled={!config.ready || busy}
           onClick={handleReset}
         >
-          <RotateCcw size={13} />
+          <RotateCcw />
           {i18n.formatMessage(messages["settings.reset"])}
-        </button>
-        {savedFlag && <span className={styles.hint}>{i18n.formatMessage(messages["settings.saved"])}</span>}
+        </Button>
       </div>
     </div>
   );

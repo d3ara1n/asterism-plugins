@@ -1,10 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import "./styles.css";
+import { useEffect, useId, useState } from "react";
 import { BookOpen, Clock, Code, Compass, Eye, Globe, MousePointerClick, Network, Terminal } from "lucide-react";
 import {
-  HeaderExcerpt,
-  ToolHeader,
-  ToolResourceSubject,
-  ToolScrollArea,
   cardRenderer,
   creationEntry,
   defineRendererPlugin,
@@ -14,6 +11,17 @@ import {
   type CreationInputProps,
   type ToolRenderProps,
 } from "@asterism-app/sdk/renderer";
+import {
+  CreationForm,
+  EmptyState,
+  Field,
+  FieldLabel,
+  HeaderExcerpt,
+  Input,
+  ToolHeader,
+  ToolResourceSubject,
+  ToolScrollArea,
+} from "@asterism-app/sdk/ui";
 import type { z } from "zod";
 import {
   BrowserAct,
@@ -30,7 +38,6 @@ import {
 import { BrowserCard, BrowserConsolePanel, BrowserHeader, BrowserNetworkPanel } from "./BrowserCard.tsx";
 import { BrowserSettingsPage } from "./BrowserSettings.tsx";
 import { messages } from "./messages.ts";
-import styles from "./renderer.module.css";
 
 function BrowserCreation({
   initialInput,
@@ -39,55 +46,42 @@ function BrowserCreation({
   cancel,
 }: CreationInputProps<{ title?: string; url?: string; width?: number; height?: number }>) {
   const i18n = useI18n();
+  const id = useId();
   const [title, setTitle] = useState(initialInput?.title ?? "");
   const [url, setUrl] = useState(initialInput?.url ?? "");
 
-  const handleSubmit = (event: FormEvent) => {
-    event.preventDefault();
-    void resolve({
-      ...(title.trim() ? { title: title.trim() } : {}),
-      ...(url.trim() ? { url: url.trim() } : {}),
-    });
-  };
-
   return (
-    <form className={styles.form} onSubmit={handleSubmit}>
-      <div className={styles.field}>
-        <label className={styles.label} htmlFor="browser-create-url">
-          {i18n.formatMessage(messages["creation.url"])}
-        </label>
-        <input
-          id="browser-create-url"
-          className={styles.input}
+    <CreationForm
+      busy={busy}
+      submitLabel={messages["creation.create"]}
+      onCancel={cancel}
+      onSubmit={() => resolve({
+        ...(title.trim() ? { title: title.trim() } : {}),
+        ...(url.trim() ? { url: url.trim() } : {}),
+      })}
+    >
+      <Field>
+        <FieldLabel htmlFor={`${id}-url`}>{i18n.formatMessage(messages["creation.url"])}</FieldLabel>
+        <Input
+          id={`${id}-url`}
           autoFocus
           spellCheck={false}
           value={url}
           placeholder={i18n.formatMessage(messages["creation.urlPlaceholder"])}
           onChange={e => setUrl(e.target.value)}
         />
-      </div>
-      <div className={styles.field}>
-        <label className={styles.label} htmlFor="browser-create-title">
-          {i18n.formatMessage(messages["creation.title"])}
-        </label>
-        <input
-          id="browser-create-title"
-          className={styles.input}
+      </Field>
+      <Field>
+        <FieldLabel htmlFor={`${id}-title`}>{i18n.formatMessage(messages["creation.title"])}</FieldLabel>
+        <Input
+          id={`${id}-title`}
           maxLength={160}
           value={title}
           placeholder={i18n.formatMessage(messages["creation.titlePlaceholder"])}
           onChange={e => setTitle(e.target.value)}
         />
-      </div>
-      <div className={styles.formFooter}>
-        <button type="button" className={styles.btn} disabled={busy} onClick={cancel}>
-          {i18n.formatMessage(messages["creation.cancel"])}
-        </button>
-        <button type="submit" className={`${styles.btn} ${styles.btnPrimary}`} disabled={busy}>
-          {i18n.formatMessage(messages["creation.create"])}
-        </button>
-      </div>
-    </form>
+      </Field>
+    </CreationForm>
   );
 }
 
@@ -109,14 +103,14 @@ function ReadBody({ result }: ToolRenderProps<z.infer<typeof BrowserRead.schema>
   const data = result?.data;
   if (!data) return null;
   return (
-    <div className={styles.toolBody}>
-      <div className={styles.toolMeta}>
+    <div className="flex flex-col gap-2">
+      <div className="type-caption flex flex-wrap gap-3">
         <span>{data.source}</span>
         <span className="type-code">{data.url}</span>
-        <span>{data.viewport.width}×{data.viewport.height}</span>
+        <span className="tabular-nums">{data.viewport.width}×{data.viewport.height}</span>
       </div>
       <ToolScrollArea label="Page content">
-        <pre className={`type-code ${styles.toolPre}`}>{data.content || "(empty)"}</pre>
+        <pre className="type-code m-0 whitespace-pre-wrap break-words text-xs">{data.content || "(empty)"}</pre>
       </ToolScrollArea>
     </div>
   );
@@ -151,24 +145,26 @@ function SeeBody({ result }: ToolRenderProps<z.infer<typeof BrowserSee.schema>>)
 
   if (!data) return null;
   return (
-    <div className={styles.toolBody}>
-      <div className={styles.toolImageWrap}>
+    <div className="flex flex-col gap-2">
+      <div className="overflow-hidden rounded-md border bg-card-shell">
         {blobUrl ? (
           <img
             src={blobUrl}
             alt={`Browser ${data.viewport.width}×${data.viewport.height}`}
-            className={styles.toolImage}
+            className="block h-auto w-full"
             onError={() => setFailed(true)}
           />
         ) : (
-          <p className={styles.panelEmpty}>
-            {failed ? i18n.formatMessage(messages["tool.imageUnavailable"]) : "..."}
-          </p>
+          <EmptyState
+            className="py-6"
+            icon={<Eye />}
+            label={failed ? i18n.formatMessage(messages["tool.imageUnavailable"]) : "…"}
+          />
         )}
       </div>
-      <div className={styles.toolMeta}>
+      <div className="type-caption flex flex-wrap gap-3">
         <span className="type-code">{data.url}</span>
-        <span>{data.viewport.width}×{data.viewport.height}</span>
+        <span className="tabular-nums">{data.viewport.width}×{data.viewport.height}</span>
       </div>
     </div>
   );
@@ -178,10 +174,10 @@ function NavigateBody({ result }: ToolRenderProps<z.infer<typeof BrowserNavigate
   const data = result?.data;
   if (!data) return null;
   return (
-    <div className={styles.toolMeta}>
+    <div className="type-caption flex flex-wrap gap-3">
       <span className="type-code">{data.url}</span>
-      {data.status !== null && <span>HTTP {data.status}</span>}
-      <span>{data.viewport.width}×{data.viewport.height}</span>
+      {data.status !== null && <span className="tabular-nums">HTTP {data.status}</span>}
+      <span className="tabular-nums">{data.viewport.width}×{data.viewport.height}</span>
     </div>
   );
 }
@@ -190,14 +186,14 @@ function ActBody({ result }: ToolRenderProps<z.infer<typeof BrowserAct.schema>>)
   const data = result?.data;
   if (!data) return null;
   return (
-    <div className={styles.toolBody}>
-      <div className={styles.toolMeta}>
+    <div className="flex flex-col gap-2">
+      <div className="type-caption flex flex-wrap gap-3">
         <span>{data.action}</span>
         <span className="type-code">{data.url}</span>
         {data.dialog && <span>Dialog: {data.dialog}</span>}
       </div>
       {(data.newConsoleErrors.length > 0 || data.newNetworkErrors.length > 0) && (
-        <pre className={`type-code ${styles.toolPre}`}>
+        <pre className="type-code m-0 whitespace-pre-wrap break-words text-xs text-destructive">
           {[...data.newConsoleErrors, ...data.newNetworkErrors].join("\n")}
         </pre>
       )}
@@ -209,9 +205,9 @@ function WaitBody({ result }: ToolRenderProps<z.infer<typeof BrowserWait.schema>
   const data = result?.data;
   if (!data) return null;
   return (
-    <div className={styles.toolMeta}>
+    <div className="type-caption flex flex-wrap gap-3">
       <span>{data.matched}</span>
-      <span>{(data.elapsedMs / 1000).toFixed(1)}s</span>
+      <span className="tabular-nums">{(data.elapsedMs / 1000).toFixed(1)}s</span>
       <span className="type-code">{data.url}</span>
     </div>
   );
@@ -222,7 +218,7 @@ function EvalBody({ result }: ToolRenderProps<z.infer<typeof BrowserEval.schema>
   if (!data) return null;
   return (
     <ToolScrollArea label="Script output">
-      <pre className={`type-code ${styles.toolPre}`}>{data.value}</pre>
+      <pre className="type-code m-0 whitespace-pre-wrap break-words text-xs">{data.value}</pre>
     </ToolScrollArea>
   );
 }
