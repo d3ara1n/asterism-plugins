@@ -1,9 +1,12 @@
 import { createElement as h, useMemo } from "react";
 import { FileDiff } from "lucide-react";
 import {
-  Diff, defineRendererPlugin, StreamingScrollArea, ToolHeader, ToolResourceSubject, ToolScrollArea, toolRenderer, useI18n,
+  defineRendererPlugin, toolRenderer, useI18n,
   type FreeformToolRenderProps,
 } from "@asterism-app/sdk/renderer";
+import {
+  Diff, StreamingScrollArea, ToolHeader, ToolResourceSubject, ToolScrollArea,
+} from "@asterism-app/sdk/ui";
 import { ApplyPatch, messages, type Receipt } from "./contract.ts";
 import { diffStats, previewFiles, type FileView } from "./preview.ts";
 import styles from "./renderer.module.css";
