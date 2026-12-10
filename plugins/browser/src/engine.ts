@@ -142,18 +142,25 @@ export class BrowserEngineManager {
   }
 
   async status(): Promise<EngineStatus> {
-    const [managedPath, systemDetectedPath, resolved, profileSizeBytes] = await Promise.all([
+    const [managedPath, systemDetectedPath, resolved, externalProfileSize, hostPartitionSize] = await Promise.all([
       this.managedExecutablePath(),
       this.detectSystemBrowser(),
       this.resolveEngine(),
       directorySize(this.profileDir),
+      this.plugin.webSurfaces.available
+        ? this.plugin.webSurfaces.partitionSize("shared").catch(() => 0)
+        : Promise.resolve(0),
     ]);
+    const activeSource = resolved?.source ?? "none";
+    const profileSizeBytes = activeSource === "host"
+      ? hostPartitionSize + externalProfileSize
+      : externalProfileSize;
     return {
       managedInstalled: managedPath !== null,
       managedPath,
       managedBrowsersDir: this.managedBrowsersDir,
       systemDetectedPath,
-      activeSource: resolved?.source ?? "none",
+      activeSource,
       activePath: resolved?.executablePath ?? null,
       profileDir: this.profileDir,
       profileSizeBytes,

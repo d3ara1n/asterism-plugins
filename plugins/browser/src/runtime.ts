@@ -11,6 +11,7 @@ import {
   type ObjectReader,
   type ResourceRef,
 } from "@asterism-app/sdk/runtime";
+import { defineAgentCreation } from "@asterism-app/builtin-api/runtime";
 import { ResourceNoticeRaised, type Json } from "@asterism-app/sdk/contracts";
 import {
   BrowserAct,
@@ -29,8 +30,10 @@ import {
   CloseBrowser,
   CreateBrowser,
   EngineStatusChanged,
+  EvalConsole,
   FALLBACK_VIEWPORT,
   GetEngineStatus,
+  GetNetworkDetail,
   InstallChromium,
   RemoveManagedChromium,
   StartBrowser,
@@ -182,6 +185,9 @@ const browserModule = defineModule(plugin => {
               url: live.url,
               title: live.title,
               viewport: live.viewport,
+              viewportMode: live.viewportMode,
+              mobile: live.mobile,
+              colorScheme: live.colorScheme,
               consoleErrors: live.errorCount,
               networkErrors: live.networkErrorCount,
               lastDialog: live.lastDialog,
@@ -192,6 +198,9 @@ const browserModule = defineModule(plugin => {
             url: state.url,
             title: "",
             viewport: state.viewport,
+            viewportMode: "auto",
+            mobile: false,
+            colorScheme: "no-preference",
             consoleErrors: 0,
             networkErrors: 0,
             lastDialog: null,
@@ -232,6 +241,15 @@ const browserModule = defineModule(plugin => {
         pages.get(object.ref.id)?.session.clearLogs(kind);
         return null;
       }),
+      implementCall(GetNetworkDetail, async ({ id }, { object }) => {
+        const session = pages.get(object.ref.id)?.session;
+        if (!session) return null;
+        return session.getNetworkDetail(id);
+      }),
+      implementCall(EvalConsole, async ({ expression }, { object }) => {
+        const session = requirePage(object);
+        return session.evalForConsole(expression);
+      }),
       implementCall(GetEngineStatus, async () => engine.status()),
       implementCall(InstallChromium, async ({ mirror }) => engine.startInstall(mirror)),
       implementCall(CancelInstallChromium, async () => {
@@ -259,8 +277,10 @@ const browserModule = defineModule(plugin => {
           const header = [
             `Browser (${data.source}): ${data.url}`,
             data.title ? `Title: ${data.title}` : null,
-            `Viewport: ${data.viewport.width}x${data.viewport.height}`,
+            `Viewport: ${data.viewport.width}x${data.viewport.height} (${data.viewportMode})`,
             data.refCount !== undefined ? `Interactive refs: ${data.refCount}` : null,
+            data.totalCount !== undefined ? `Total entries: ${data.totalCount}` : null,
+            data.lastId !== undefined ? `Last ID: ${data.lastId}` : null,
             data.consoleErrors > 0 ? `Console errors: ${data.consoleErrors}` : null,
             data.networkErrors > 0 ? `Network errors: ${data.networkErrors}` : null,
             data.lastDialog ? `Last dialog: ${data.lastDialog}` : null,
@@ -272,20 +292,22 @@ const browserModule = defineModule(plugin => {
       implementTool(BrowserSee, {
         call: (_state, target, _args, { object, signal }) =>
           outcome(signal, async () => {
-            const shot = await requirePage(object).see(target?.fullPage ?? false, signal);
+            const shot = await requirePage(object).see(target, signal);
             const image = await object.content.stage(shot.png);
             return {
               image,
               url: shot.url,
               title: shot.title,
               viewport: shot.viewport,
+              viewportMode: shot.viewportMode,
               fullPage: shot.fullPage,
+              ...(shot.target ? { target: shot.target } : {}),
             };
           }),
         toModel: data => [
           {
             kind: "text",
-            text: `Browser screenshot (${data.viewport.width}×${data.viewport.height}${data.fullPage ? ", full page" : ""}): ${data.url}${data.title ? ` — ${data.title}` : ""}`,
+            text: `Browser screenshot (${data.viewport.width}×${data.viewport.height}, ${data.viewportMode}${data.target ? `, element ${data.target}` : data.fullPage ? ", full page" : ""}): ${data.url}${data.title ? ` — ${data.title}` : ""}`,
           },
           { kind: "file", file: data.image, mediaType: "image/png", filename: "browser.png" },
         ],
@@ -310,7 +332,18 @@ const browserModule = defineModule(plugin => {
   };
 });
 
+const browserAgentCreation = defineAgentCreation({
+  id: CreateBrowser.id,
+  creation: CreateBrowser,
+  description: "Create a shared interactive Chromium browser page resource for inspecting, testing, and debugging web pages.",
+  guidelines: [
+    "All Browser resources share one persistent Chromium profile (cookies, logins, and site storage) across resources and sessions.",
+    "Creation does not launch Chromium immediately; the page starts lazily on first user interaction or browser tool call.",
+    "Each resource represents a single page. Popups and target=\"_blank\" links redirect into the same page.",
+  ],
+});
+
 export default definePlugin({
   namespace,
-  modules: [browserModule],
+  modules: [browserModule, browserAgentCreation],
 });

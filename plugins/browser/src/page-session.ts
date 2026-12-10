@@ -3,6 +3,7 @@ import type { CDPSession, Dialog, Page, Request, Response } from "playwright-cor
 import type { z } from "zod";
 import {
   inactiveBrowserStatus,
+  VIEWPORT_PRESETS,
   type BrowserAct,
   type BrowserDown,
   type BrowserNavigate,
@@ -10,26 +11,46 @@ import {
   type BrowserResourceState,
   type BrowserStatus,
   type BrowserUp,
+  type BrowserViewportConfig,
   type BrowserWait,
+  type ColorScheme,
   type ConsoleEntry,
+  type NetworkDetail,
   type NetworkEntry,
   type Viewport,
+  type ViewportMode,
   type browserActArgsSchema,
   type browserNavigateArgsSchema,
   type browserReadTargetSchema,
+  type browserSeeTargetSchema,
   type browserWaitTargetSchema,
 } from "./contract.ts";
 import { PREFERRED_VIDEO_CODECS, type ImeAnchor, type VideoChunkPacket, type VideoCodecId } from "./driver.ts";
-import { actOnSurface, evalOnSurface, waitOnSurface } from "./host-surface.ts";
+import {
+  actOnSurface,
+  evalOnSurface,
+  evalUserScriptOnSurface,
+  screenshotElementOnSurface,
+  waitOnSurface,
+  type NetworkIdleSnapshot,
+} from "./host-surface.ts";
 import { CURSOR_BINDING, IME_BINDING, PAGE_INTERACTION_SCRIPT } from "./page-interaction.ts";
 import {
+  buildDomInspectScript,
+  buildEvalWrapper,
+  buildExtractSnapshotScript,
+  buildExtractTextScript,
   clipText,
-  EXTRACT_SNAPSHOT_SCRIPT,
+  formatCdpRemoteObject,
   formatConsoleLogs,
+  formatDomInspect,
+  formatNetworkDetail,
   formatNetworkLogs,
   formatSnapshot,
   REF_STORE_KEY,
   TRANSIENT_REF_ATTR,
+  type CdpRemoteObject,
+  type DomInspectData,
   type SnapshotNode,
 } from "./snapshot.ts";
 import { BrowserError, type BrowserSingleton, type PageLease } from "./singleton.ts";
@@ -37,11 +58,16 @@ import { normalizeUrl } from "./url.ts";
 import { alignEven } from "./video-bridge.ts";
 
 const MAX_LOG_ENTRIES = 200;
+const MAX_REQUEST_BODY_CHARS = 32_000;
+const MAX_RESPONSE_BODY_CHARS = 64_000;
+const NETWORK_IDLE_QUIET_MS = 500;
 const SCREENCAST_CRISP_QUALITY = 90;
 const SCREENCAST_MOTION_QUALITY = 72;
 const MOTION_FRAME_THRESHOLD_MS = 140;
 const CRISP_SETTLE_DELAY_MS = 260;
 const MAX_GOP_CACHE_FRAMES = 90;
+
+const TEXT_MIME_RE = /^(text\/|application\/(json|javascript|ecmascript|xml|xhtml\+xml|x-www-form-urlencoded|graphql|ld\+json)|.*\+json|.*\+xml)/i;
 
 export interface BrowserViewer {
   send(frame: BrowserDown): void;
@@ -77,10 +103,60 @@ interface VideoStreamSpec {
   codec: VideoCodecId;
 }
 
+interface InternalNetworkDetail {
+  cdpRequestId?: string;
+  statusText: string | null;
+  mimeType: string | null;
+  requestHeaders: Record<string, string>;
+  requestBody: string | null;
+  responseHeaders: Record<string, string>;
+  responseBody: string | null;
+  bodyTruncated: boolean;
+  bodyFetched: boolean;
+}
+
+interface NetworkWaiter {
+  predicate: (entry: { url: string; status: number | null; ok: boolean | null; error: string | null }) => boolean;
+  resolve: (hit: { url: string; status: number | null }) => void;
+}
+
+function isStreamingResourceType(resourceType: string): boolean {
+  const lower = resourceType.toLowerCase();
+  return lower === "websocket" || lower === "eventsource";
+}
+
+function normalizeHeaders(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v === undefined || v === null) continue;
+    out[k] = String(v).slice(0, 2000);
+  }
+  return out;
+}
+
+function isTextMime(mimeType: string | null, resourceType: string): boolean {
+  if (mimeType && TEXT_MIME_RE.test(mimeType)) return true;
+  const rt = resourceType.toLowerCase();
+  return !mimeType && (rt === "fetch" || rt === "xhr" || rt === "document" || rt === "script" || rt === "stylesheet");
+}
+
+function formatCdpLocation(stackTrace: unknown): string | null {
+  if (!stackTrace || typeof stackTrace !== "object") return null;
+  const frames = (stackTrace as { callFrames?: Array<{ url?: string; lineNumber?: number; columnNumber?: number }> }).callFrames;
+  if (!Array.isArray(frames) || frames.length === 0) return null;
+  const first = frames.find(f => f.url) ?? frames[0];
+  if (!first?.url) return null;
+  const line = typeof first.lineNumber === "number" ? first.lineNumber + 1 : null;
+  const col = typeof first.columnNumber === "number" ? first.columnNumber + 1 : null;
+  return line !== null ? `${first.url}:${line}${col !== null ? `:${col}` : ""}` : first.url;
+}
+
 export class BrowserPageSession {
   private surface: WebSurface | null = null;
   private surfaceUnsub: (() => void) | null = null;
-  private hostRequestMap = new Map<string, { id: number; start: number }>();
+  private hostRequestMap = new Map<string, { id: number; start: number; resourceType: string }>();
+  private lastMainFrameStatus: number | null = null;
 
   private lease: PageLease | null = null;
   private cdp: CDPSession | null = null;
@@ -109,7 +185,11 @@ export class BrowserPageSession {
   private logSeq = 0;
   private consoleEntries: ConsoleEntry[] = [];
   private networkEntries: NetworkEntry[] = [];
-  private readonly requestStarts = new WeakMap<Request, { id: number; start: number }>();
+  private networkDetails = new Map<number, InternalNetworkDetail>();
+  private readonly requestStarts = new WeakMap<Request, { id: number; start: number; key: string; resourceType: string }>();
+  private readonly inFlightRequests = new Map<string, string>();
+  private lastNetworkActivityAt = Date.now();
+  private readonly networkWaiters = new Set<NetworkWaiter>();
   private nextDialog: PendingDialogPolicy | null = null;
   private lastActDialog: string | null = null;
 
@@ -196,6 +276,7 @@ export class BrowserPageSession {
     this.surfaceUnsub = null;
     this.hostStreamTarget = "none";
     this.hostRequestMap.clear();
+    this.inFlightRequests.clear();
     this.cdp = null;
     this.lease = null;
     this.videoFailed = false;
@@ -232,9 +313,88 @@ export class BrowserPageSession {
 
   clearLogs(kind: "console" | "network" | "all"): void {
     if (kind === "console" || kind === "all") this.consoleEntries = [];
-    if (kind === "network" || kind === "all") this.networkEntries = [];
+    if (kind === "network" || kind === "all") {
+      this.networkEntries = [];
+      this.networkDetails.clear();
+    }
     this.syncLogCounts();
     this.broadcastLogs();
+  }
+
+  async getNetworkDetail(id: number): Promise<NetworkDetail | null> {
+    const entry = this.networkEntries.find(item => item.id === id);
+    if (!entry) return null;
+    const detail = this.networkDetails.get(id);
+    if (!detail) {
+      return {
+        ...entry,
+        statusText: null,
+        mimeType: null,
+        requestHeaders: {},
+        requestBody: null,
+        responseHeaders: {},
+        responseBody: null,
+        bodyTruncated: false,
+      };
+    }
+
+    // Lazily fetch response body over CDP on Host WebSurface when requested.
+    if (this.surface && detail.cdpRequestId && !detail.bodyFetched && entry.error === null && entry.status !== null) {
+      detail.bodyFetched = true;
+      if (isTextMime(detail.mimeType, entry.resourceType)) {
+        try {
+          const res = await this.surface.cdp<{ body?: string; base64Encoded?: boolean }>("Network.getResponseBody", {
+            requestId: detail.cdpRequestId,
+          });
+          if (typeof res?.body === "string" && !res.base64Encoded) {
+            if (res.body.length > MAX_RESPONSE_BODY_CHARS) {
+              detail.responseBody = res.body.slice(0, MAX_RESPONSE_BODY_CHARS);
+              detail.bodyTruncated = true;
+            } else {
+              detail.responseBody = res.body;
+            }
+          }
+        } catch {
+          /* Body may be evicted or unavailable for redirects/204s. */
+        }
+      }
+    }
+
+    return {
+      ...entry,
+      statusText: detail.statusText,
+      mimeType: detail.mimeType,
+      requestHeaders: { ...detail.requestHeaders },
+      requestBody: detail.requestBody,
+      responseHeaders: { ...detail.responseHeaders },
+      responseBody: detail.responseBody,
+      bodyTruncated: detail.bodyTruncated,
+    };
+  }
+
+  async evalForConsole(expression: string): Promise<{ value: string; isError: boolean; truncated: boolean }> {
+    const controller = new AbortController();
+    try {
+      const res = await this.evaluate(expression, controller.signal);
+      this.pushConsole({
+        id: ++this.logSeq,
+        timestamp: Date.now(),
+        level: "log",
+        text: `> ${expression}\n${res.value}`.slice(0, 2000),
+        location: "console",
+      });
+      return { value: res.value, isError: false, truncated: res.truncated };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.pushConsole({
+        id: ++this.logSeq,
+        timestamp: Date.now(),
+        level: "error",
+        text: `> ${expression}\n${message}`.slice(0, 2000),
+        location: "console",
+      });
+      return { value: message, isError: true, truncated: false };
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -248,101 +408,126 @@ export class BrowserPageSession {
     signal.throwIfAborted();
     await this.ensureBackend(signal);
     const source = target?.source ?? "snapshot";
+    const maxChars = target?.maxChars ?? 24_000;
 
-    if (this.surface) {
-      const surface = this.surface;
-      const meta = {
-        url: await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url),
-        title: await evalOnSurface<string>(surface, "document.title").catch(() => this._status.title),
-        viewport: { ...this._status.viewport },
-        consoleErrors: this._status.errorCount,
-        networkErrors: this._status.networkErrorCount,
-        lastDialog: this._status.lastDialog,
-      };
-      if (source === "console") {
-        const formatted = formatConsoleLogs(this.consoleEntries, { onlyErrors: target?.onlyErrors, limit: target?.limit });
-        return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
-      }
-      if (source === "network") {
-        const formatted = formatNetworkLogs(this.networkEntries, { onlyErrors: target?.onlyErrors, limit: target?.limit });
-        return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
-      }
-      if (source === "text") {
-        const maxChars = target?.limit ? target.limit * 100 : 24_000;
-        const rawText = await evalOnSurface<string>(surface, "document.body?.innerText ?? ''");
-        const formatted = clipText(String(rawText ?? ""), maxChars);
-        return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
-      }
-      const maxChars = target?.limit ? target.limit * 100 : 24_000;
-      const extracted = await evalOnSurface<{ nodes: SnapshotNode[]; refCount: number }>(surface, EXTRACT_SNAPSHOT_SCRIPT);
-      const formatted = formatSnapshot(extracted?.nodes ?? [], maxChars);
+    const meta = await this.collectPageMeta();
+
+    if (source === "console") {
+      const formatted = formatConsoleLogs(this.consoleEntries, {
+        onlyErrors: target?.onlyErrors,
+        sinceId: target?.sinceId,
+        filter: target?.filter,
+        limit: target?.limit,
+      });
       return {
-        source: "snapshot",
+        source,
         ...meta,
         content: formatted.content,
         truncated: formatted.truncated,
-        refCount: extracted?.refCount ?? 0,
+        totalCount: formatted.totalCount,
+        lastId: formatted.lastId,
       };
     }
 
-    const page = await this.ensurePage(signal);
-    const meta = {
-      url: page.url(),
-      title: await page.title().catch(() => this._status.title),
-      viewport: { ...this._status.viewport },
-      consoleErrors: this._status.errorCount,
-      networkErrors: this._status.networkErrorCount,
-      lastDialog: this._status.lastDialog,
-    };
-
-    if (source === "console") {
-      const formatted = formatConsoleLogs(this.consoleEntries, { onlyErrors: target?.onlyErrors, limit: target?.limit });
-      return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
-    }
     if (source === "network") {
-      const formatted = formatNetworkLogs(this.networkEntries, { onlyErrors: target?.onlyErrors, limit: target?.limit });
-      return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
+      if (target?.requestId !== undefined) {
+        const detail = await this.getNetworkDetail(target.requestId);
+        if (!detail) {
+          throw new BrowserError("not_found", `Network request #${target.requestId} is not in the retained buffer (last ${MAX_LOG_ENTRIES} requests).`);
+        }
+        const formatted = formatNetworkDetail(detail, maxChars);
+        return {
+          source,
+          ...meta,
+          content: formatted.content,
+          truncated: formatted.truncated,
+          lastId: detail.id,
+        };
+      }
+      const formatted = formatNetworkLogs(this.networkEntries, {
+        onlyErrors: target?.onlyErrors,
+        sinceId: target?.sinceId,
+        resourceType: target?.resourceType,
+        filter: target?.filter,
+        limit: target?.limit,
+      });
+      return {
+        source,
+        ...meta,
+        content: formatted.content,
+        truncated: formatted.truncated,
+        totalCount: formatted.totalCount,
+        lastId: formatted.lastId,
+      };
     }
-    if (source === "text") {
-      const maxChars = target?.limit ? target.limit * 100 : 24_000;
-      const rawText = await page.evaluate(() => document.body?.innerText ?? "");
-      const formatted = clipText(rawText, maxChars);
+
+    if (source === "dom") {
+      const script = buildDomInspectScript({
+        ref: target?.ref,
+        selector: target?.selector,
+        includeStyles: target?.includeStyles,
+        maxHtmlChars: maxChars,
+      });
+      const info = await this.evalInternalScript<DomInspectData>(script, target?.ref);
+      const formatted = formatDomInspect(info, maxChars);
       return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
     }
 
-    const maxChars = target?.limit ? target.limit * 100 : 24_000;
-    const extracted = await page.evaluate(EXTRACT_SNAPSHOT_SCRIPT) as { nodes: SnapshotNode[]; refCount: number };
-    const formatted = formatSnapshot(extracted.nodes, maxChars);
+    if (source === "text") {
+      const script = buildExtractTextScript({ ref: target?.ref, selector: target?.selector });
+      const rawText = await this.evalInternalScript<string>(script, target?.ref);
+      const formatted = clipText(String(rawText ?? ""), maxChars);
+      return { source, ...meta, content: formatted.content, truncated: formatted.truncated };
+    }
+
+    const script = buildExtractSnapshotScript({ ref: target?.ref, selector: target?.selector });
+    const extracted = await this.evalInternalScript<{ nodes: SnapshotNode[]; refCount: number }>(script, target?.ref);
+    const formatted = formatSnapshot(extracted?.nodes ?? [], maxChars);
     return {
       source: "snapshot",
       ...meta,
       content: formatted.content,
       truncated: formatted.truncated,
-      refCount: extracted.refCount,
+      refCount: extracted?.refCount ?? 0,
     };
   }
 
-  async see(fullPage: boolean, signal: AbortSignal): Promise<{ png: Uint8Array; url: string; title: string; viewport: Viewport; fullPage: boolean }> {
+  async see(
+    target: z.infer<typeof browserSeeTargetSchema>,
+    signal: AbortSignal,
+  ): Promise<{ png: Uint8Array; url: string; title: string; viewport: Viewport; viewportMode: ViewportMode; fullPage: boolean; target?: string }> {
     signal.throwIfAborted();
     await this.ensureBackend(signal);
+    const targetLabel = target?.ref ?? target?.selector;
+    const fullPage = !targetLabel && (target?.fullPage ?? false);
+
     if (this.surface) {
-      const png = await this.surface.screenshot({ fullPage });
+      const png = targetLabel
+        ? await screenshotElementOnSurface(this.surface, target?.ref, target?.selector, signal)
+        : await this.surface.screenshot({ fullPage });
       return {
         png,
         url: await evalOnSurface<string>(this.surface, "location.href").catch(() => this._status.url),
         title: await evalOnSurface<string>(this.surface, "document.title").catch(() => this._status.title),
         viewport: { ...this._status.viewport },
+        viewportMode: this._status.viewportMode,
         fullPage,
+        ...(targetLabel ? { target: targetLabel } : {}),
       };
     }
+
     const page = await this.ensurePage(signal);
-    const buffer = await page.screenshot({ type: "png", fullPage });
+    const buffer = targetLabel
+      ? await this.withTargetLocator(page, target?.ref, target?.selector, loc => loc.screenshot({ type: "png", timeout: 10_000 }))
+      : await page.screenshot({ type: "png", fullPage });
     return {
       png: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength),
       url: page.url(),
       title: await page.title().catch(() => this._status.title),
       viewport: { ...this._status.viewport },
+      viewportMode: this._status.viewportMode,
       fullPage,
+      ...(targetLabel ? { target: targetLabel } : {}),
     };
   }
 
@@ -356,8 +541,28 @@ export class BrowserPageSession {
     const started = Date.now();
     const timeoutMs = timeoutSeconds !== undefined ? Math.round(timeoutSeconds * 1000) : 30_000;
 
+    if (target) {
+      const specified = [
+        target.selector ? "selector" : null,
+        target.text ? "text" : null,
+        target.url ? "url" : null,
+        target.requestUrl ? "requestUrl" : null,
+        target.expression ? "expression" : null,
+      ].filter(Boolean);
+      if (specified.length > 1) {
+        throw new BrowserError("invalid_argument", `Specify at most one wait condition; received: ${specified.join(", ")}.`);
+      }
+    }
+
     if (this.surface) {
-      const matched = await waitOnSurface(this.surface, target, timeoutMs, signal);
+      const matched = await waitOnSurface(
+        this.surface,
+        target,
+        timeoutMs,
+        signal,
+        () => this.getNetworkIdleSnapshot(),
+        (predicate, ms, sig) => this.waitForNetworkRequest(predicate, ms, sig),
+      );
       const url = await evalOnSurface<string>(this.surface, "location.href").catch(() => this._status.url);
       const title = await evalOnSurface<string>(this.surface, "document.title").catch(() => this._status.title);
       this.patchStatus({ url, title });
@@ -365,12 +570,33 @@ export class BrowserPageSession {
     }
 
     const page = await this.ensurePage(signal);
-    let matched = "networkidle";
+    let matched = "loadState:networkidle";
     await this.withAbort(signal, async () => {
+      if (target?.requestUrl) {
+        const expectedUrl = target.requestUrl;
+        const expectedStatus = target.requestStatus;
+        const hit = await this.waitForNetworkRequest(
+          entry => entry.url.includes(expectedUrl) && (expectedStatus === undefined || entry.status === expectedStatus),
+          timeoutMs,
+          signal,
+        );
+        matched = `request:${expectedUrl}${hit.status !== null ? ` (${hit.status})` : ""}`;
+        return;
+      }
+      if (target?.expression) {
+        matched = `expression:${target.expression.slice(0, 60)}`;
+        await this.pollExpressionOnPlaywright(page, target.expression, timeoutMs, signal);
+        return;
+      }
       if (!target || (!target.selector && !target.text && !target.url)) {
         const loadState = target?.loadState ?? "networkidle";
         matched = `loadState:${loadState}`;
-        await page.waitForLoadState(loadState, { timeout: timeoutMs });
+        if (loadState === "networkidle") {
+          await page.waitForLoadState("load", { timeout: timeoutMs });
+          await this.waitForNonStreamingIdle(Math.max(500, timeoutMs - (Date.now() - started)), signal);
+        } else {
+          await page.waitForLoadState(loadState, { timeout: timeoutMs });
+        }
       } else if (target.selector) {
         const state = target.state ?? "visible";
         matched = `selector:${target.selector} (${state})`;
@@ -401,25 +627,64 @@ export class BrowserPageSession {
   ): Promise<z.infer<typeof BrowserNavigate.schema>> {
     signal.throwIfAborted();
     await this.ensureBackend(signal);
-    if (args.viewport) {
-      await this.setViewport(args.viewport);
+
+    // Apply viewport mode / emulation changes first.
+    if (args.viewport !== undefined) {
+      await this.applyViewportConfig(args.viewport);
     }
-    const action = args.action ?? (args.url ? "goto" : "reload");
+    if (args.colorScheme !== undefined) {
+      await this.setColorScheme(args.colorScheme);
+    }
+
+    const action = args.action ?? (
+      args.url
+        ? "goto"
+        : (args.viewport !== undefined || args.colorScheme !== undefined)
+          ? "resize"
+          : (args.clearTarget === "console" || args.clearTarget === "network")
+            ? "clear_logs"
+            : (args.clearTarget === "cookies" || args.clearTarget === "storage")
+              ? "clear_storage"
+              : "reload"
+    );
+
+    if (action === "resize") {
+      return this.buildNavigateResult("resize", null);
+    }
+
+    if (action === "clear_logs") {
+      const target = args.clearTarget === "console" || args.clearTarget === "network" ? args.clearTarget : "all";
+      this.clearLogs(target);
+      return this.buildNavigateResult("clear_logs", null);
+    }
+
+    if (action === "clear_storage") {
+      const target = args.clearTarget === "cookies" || args.clearTarget === "storage" ? args.clearTarget : "all";
+      await this.clearCurrentOriginStorage(target);
+      return this.buildNavigateResult("clear_storage", null);
+    }
+
+    const waitUntil = args.waitUntil ?? "domcontentloaded";
 
     if (this.surface) {
       const surface = this.surface;
+      const surfaceWaitUntil = waitUntil === "domcontentloaded" ? "domcontentloaded" : "load";
+      this.lastMainFrameStatus = null;
       this.patchStatus({ state: "navigating", error: null });
       try {
         await this.withAbort(signal, async () => {
           if (action === "goto") {
             if (!args.url) throw new BrowserError("invalid_argument", "Provide args.url for goto navigation.");
-            await surface.navigate(normalizeUrl(args.url));
+            await surface.navigate(normalizeUrl(args.url), { waitUntil: surfaceWaitUntil, timeoutMs: 30_000 });
           } else if (action === "back") {
-            await surface.goBack();
+            await surface.goBack({ waitUntil: surfaceWaitUntil, timeoutMs: 15_000 });
           } else if (action === "forward") {
-            await surface.goForward();
+            await surface.goForward({ waitUntil: surfaceWaitUntil, timeoutMs: 15_000 });
           } else {
-            await surface.reload();
+            await surface.reload({ waitUntil: surfaceWaitUntil, ignoreCache: args.ignoreCache, timeoutMs: 30_000 });
+          }
+          if (waitUntil === "networkidle") {
+            await this.waitForNonStreamingIdle(15_000, signal);
           }
         });
       } catch (error) {
@@ -430,20 +695,11 @@ export class BrowserPageSession {
       const url = await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url);
       const title = await evalOnSurface<string>(surface, "document.title").catch(() => this._status.title);
       this.patchStatus({ state: "ready", error: null, url, title });
-      return {
-        url: this._status.url,
-        title: this._status.title,
-        status: null,
-        viewport: { ...this._status.viewport },
-        canGoBack: this._status.canGoBack,
-        canGoForward: this._status.canGoForward,
-        consoleErrors: this._status.errorCount,
-        networkErrors: this._status.networkErrorCount,
-      };
+      return this.buildNavigateResult(action, this.lastMainFrameStatus);
     }
 
     const page = await this.ensurePage(signal);
-    const waitUntil = args.waitUntil ?? "domcontentloaded";
+    const pwWaitUntil = waitUntil === "networkidle" ? "load" : waitUntil;
     let response: Response | null = null;
 
     this.patchStatus({ state: "navigating", error: null });
@@ -452,13 +708,21 @@ export class BrowserPageSession {
         if (action === "goto") {
           if (!args.url) throw new BrowserError("invalid_argument", "Provide args.url for goto navigation.");
           const normalized = normalizeUrl(args.url);
-          response = await page.goto(normalized, { waitUntil, timeout: 30_000 });
+          response = await page.goto(normalized, { waitUntil: pwWaitUntil, timeout: 30_000 });
         } else if (action === "back") {
-          response = await page.goBack({ waitUntil, timeout: 15_000 });
+          response = await page.goBack({ waitUntil: pwWaitUntil, timeout: 15_000 });
         } else if (action === "forward") {
-          response = await page.goForward({ waitUntil, timeout: 15_000 });
+          response = await page.goForward({ waitUntil: pwWaitUntil, timeout: 15_000 });
         } else {
-          response = await page.reload({ waitUntil, timeout: 30_000 });
+          if (args.ignoreCache && this.cdp) {
+            await this.cdp.send("Page.reload", { ignoreCache: true });
+            await page.waitForLoadState(pwWaitUntil, { timeout: 30_000 });
+          } else {
+            response = await page.reload({ waitUntil: pwWaitUntil, timeout: 30_000 });
+          }
+        }
+        if (waitUntil === "networkidle") {
+          await this.waitForNonStreamingIdle(15_000, signal);
         }
       });
     } catch (error) {
@@ -469,16 +733,7 @@ export class BrowserPageSession {
 
     await this.syncPageMetadata(page);
     this.patchStatus({ state: "ready", error: null });
-    return {
-      url: this._status.url,
-      title: this._status.title,
-      status: response ? (response as Response).status() : null,
-      viewport: { ...this._status.viewport },
-      canGoBack: this._status.canGoBack,
-      canGoForward: this._status.canGoForward,
-      consoleErrors: this._status.errorCount,
-      networkErrors: this._status.networkErrorCount,
-    };
+    return this.buildNavigateResult(action, response ? (response as Response).status() : null);
   }
 
   async act(
@@ -509,23 +764,7 @@ export class BrowserPageSession {
       const url = await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url);
       const title = await evalOnSurface<string>(surface, "document.title").catch(() => this._status.title);
       this.patchStatus({ url, title });
-      const newConsoleErrors = this.consoleEntries
-        .filter(entry => entry.id > beforeConsoleId && (entry.level === "error" || entry.level === "pageerror"))
-        .slice(-5)
-        .map(entry => entry.text);
-      const newNetworkErrors = this.networkEntries
-        .filter(entry => entry.id > beforeNetworkId && (entry.error !== null || (entry.status !== null && entry.status >= 400)))
-        .slice(-5)
-        .map(entry => `${entry.method} ${entry.error ?? entry.status} ${entry.url}`);
-      return {
-        action: args.action,
-        url,
-        title,
-        navigated: url !== beforeUrl,
-        dialog: this.lastActDialog,
-        newConsoleErrors,
-        newNetworkErrors,
-      };
+      return this.buildActResult(args.action, beforeUrl, url, title, beforeConsoleId, beforeNetworkId);
     }
 
     const page = await this.ensurePage(signal);
@@ -537,6 +776,9 @@ export class BrowserPageSession {
     if (args.dialog) {
       this.nextDialog = { action: args.dialog, text: args.dialogText };
     }
+
+    const button = args.button ?? "left";
+    const modifiers = args.modifiers;
 
     try {
       await this.withAbort(signal, async () => {
@@ -572,10 +814,37 @@ export class BrowserPageSession {
           return;
         }
 
+        if (args.action === "drag") {
+          const startPoint = await this.resolvePlaywrightPoint(page, args.ref, args.selector, args.x, args.y);
+          if (!startPoint) throw new BrowserError("invalid_argument", "Provide ref, selector, or (x, y) as drag start.");
+          const endPoint = await this.resolvePlaywrightPoint(page, args.toRef, args.toSelector, args.toX, args.toY);
+          if (!endPoint) throw new BrowserError("invalid_argument", "Provide toRef, toSelector, or (toX, toY) as drag destination.");
+          await page.mouse.move(startPoint.x, startPoint.y);
+          await page.mouse.down();
+          await page.mouse.move(endPoint.x, endPoint.y, { steps: 8 });
+          await page.mouse.up();
+          return;
+        }
+
+        if (args.action === "upload") {
+          if (!args.files?.length) throw new BrowserError("invalid_argument", "Provide args.files for upload.");
+          if (!args.ref && !args.selector) throw new BrowserError("invalid_argument", "Action upload requires ref or selector.");
+          await this.withTargetLocator(page, args.ref, args.selector, loc => loc.setInputFiles(args.files!, { timeout: 10_000 }));
+          return;
+        }
+
         if (!args.ref && !args.selector && args.x !== undefined && args.y !== undefined) {
-          if (args.action === "click") { await page.mouse.click(args.x, args.y); return; }
-          if (args.action === "dblclick") { await page.mouse.dblclick(args.x, args.y); return; }
           if (args.action === "hover") { await page.mouse.move(args.x, args.y); return; }
+          if (args.action === "click" || args.action === "dblclick") {
+            for (const mod of modifiers ?? []) await page.keyboard.down(mod);
+            try {
+              if (args.action === "click") await page.mouse.click(args.x, args.y, { button });
+              else await page.mouse.dblclick(args.x, args.y, { button });
+            } finally {
+              for (const mod of [...(modifiers ?? [])].reverse()) await page.keyboard.up(mod);
+            }
+            return;
+          }
           throw new BrowserError("invalid_argument", `Action ${args.action} requires ref or selector.`);
         }
 
@@ -586,13 +855,13 @@ export class BrowserPageSession {
         await this.withTargetLocator(page, args.ref, args.selector, async loc => {
           switch (args.action) {
             case "click":
-              await loc.click({ timeout: 10_000 });
+              await loc.click({ timeout: 10_000, button, ...(modifiers?.length ? { modifiers: [...modifiers] } : {}) });
               break;
             case "dblclick":
-              await loc.dblclick({ timeout: 10_000 });
+              await loc.dblclick({ timeout: 10_000, button, ...(modifiers?.length ? { modifiers: [...modifiers] } : {}) });
               break;
             case "hover":
-              await loc.hover({ timeout: 10_000 });
+              await loc.hover({ timeout: 10_000, ...(modifiers?.length ? { modifiers: [...modifiers] } : {}) });
               break;
             case "fill":
               if (args.text === undefined) throw new BrowserError("invalid_argument", "Provide args.text for fill.");
@@ -626,24 +895,7 @@ export class BrowserPageSession {
     }
 
     await this.syncPageMetadata(page);
-    const newConsoleErrors = this.consoleEntries
-      .filter(entry => entry.id > beforeConsoleId && (entry.level === "error" || entry.level === "pageerror"))
-      .slice(-5)
-      .map(entry => entry.text);
-    const newNetworkErrors = this.networkEntries
-      .filter(entry => entry.id > beforeNetworkId && (entry.error !== null || (entry.status !== null && entry.status >= 400)))
-      .slice(-5)
-      .map(entry => `${entry.method} ${entry.error ?? entry.status} ${entry.url}`);
-
-    return {
-      action: args.action,
-      url: this._status.url,
-      title: this._status.title,
-      navigated: this._status.url !== beforeUrl,
-      dialog: this.lastActDialog,
-      newConsoleErrors,
-      newNetworkErrors,
-    };
+    return this.buildActResult(args.action, beforeUrl, this._status.url, this._status.title, beforeConsoleId, beforeNetworkId);
   }
 
   async evaluate(expression: string, signal: AbortSignal): Promise<{ url: string; value: string; truncated: boolean }> {
@@ -651,49 +903,56 @@ export class BrowserPageSession {
     await this.ensureBackend(signal);
     if (this.surface) {
       const surface = this.surface;
-      const result = await this.withAbort(signal, () =>
-        evalOnSurface<string>(surface, `(async () => {
-          const out = await (async () => (${expression}))();
-          if (out === undefined) return "undefined";
-          try { return JSON.stringify(out, null, 2); } catch { return String(out); }
-        })()`),
-      );
-      const clipped = clipText(String(result), 16_000);
+      const raw = await this.withAbort(signal, () => evalUserScriptOnSurface(surface, expression));
+      const clipped = clipText(raw, 16_000);
       const url = await evalOnSurface<string>(surface, "location.href").catch(() => this._status.url);
       return { url, value: clipped.content, truncated: clipped.truncated };
     }
+
     const page = await this.ensurePage(signal);
-    const result = await this.withAbort(signal, async () => {
-      return page.evaluate(async (source: string) => {
-        const fn = new Function(`return (async () => (${source}))()`);
-        const out = await fn();
-        if (out === undefined) return "undefined";
-        try {
-          return JSON.stringify(out, null, 2);
-        } catch {
-          return String(out);
+    const wrapped = buildEvalWrapper(expression);
+    const raw = await this.withAbort(signal, async () => {
+      if (this.cdp) {
+        const res = await this.cdp.send("Runtime.evaluate", {
+          expression: wrapped,
+          awaitPromise: true,
+          returnByValue: true,
+        }) as { result?: { value?: unknown }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
+        if (res.exceptionDetails) {
+          throw new BrowserError(
+            "action_failed",
+            res.exceptionDetails.exception?.description || res.exceptionDetails.text || "JavaScript evaluation error.",
+          );
         }
-      }, expression);
+        return String(res.result?.value ?? "undefined");
+      }
+      const out = await page.evaluate(wrapped);
+      return String(out ?? "undefined");
     });
-    const clipped = clipText(String(result), 16_000);
+    const clipped = clipText(raw, 16_000);
     return { url: page.url(), value: clipped.content, truncated: clipped.truncated };
   }
 
-  async setViewport(viewport: Viewport, dpr?: number): Promise<void> {
+  async setViewport(viewport: Viewport, dpr?: number, mobile?: boolean): Promise<void> {
     const clamped: Viewport = {
       width: Math.max(200, Math.min(3840, Math.round(viewport.width))),
       height: Math.max(160, Math.min(2160, Math.round(viewport.height))),
     };
-    const nextDpr = dpr !== undefined ? Math.max(1, Math.min(2, dpr)) : this.dpr;
+    const nextDpr = dpr !== undefined ? Math.max(1, Math.min(3, dpr)) : this.dpr;
+    const nextMobile = mobile !== undefined ? mobile : this._status.mobile;
     const sizeChanged = this._status.viewport.width !== clamped.width || this._status.viewport.height !== clamped.height;
     const dprChanged = this.dpr !== nextDpr;
+    const mobileChanged = this._status.mobile !== nextMobile;
     this.dpr = nextDpr;
-    if (sizeChanged) {
-      this.patchStatus({ viewport: clamped });
+    if (sizeChanged || mobileChanged) {
+      this.patchStatus({ viewport: clamped, mobile: nextMobile });
     }
     if (this.surface) {
       if (sizeChanged || dprChanged) {
         await this.surface.setViewport({ width: clamped.width, height: clamped.height, dpr: nextDpr });
+      }
+      if (mobileChanged || sizeChanged) {
+        await this.surface.cdp("Emulation.setTouchEmulationEnabled", { enabled: nextMobile }).catch(() => {});
       }
       await this.syncStream(sizeChanged || dprChanged);
       return;
@@ -702,11 +961,354 @@ export class BrowserPageSession {
       if (sizeChanged) {
         await this.lease.page.setViewportSize(clamped);
       }
-      if (this.cdp && (sizeChanged || dprChanged)) {
-        await this.applyDeviceMetrics(clamped, nextDpr);
+      if (this.cdp && (sizeChanged || dprChanged || mobileChanged)) {
+        await this.applyDeviceMetrics(clamped, nextDpr, nextMobile);
       }
       await this.syncStream(sizeChanged || dprChanged);
     }
+  }
+
+  async setViewportMode(
+    mode: "auto" | "fixed",
+    options?: { width: number; height: number; mobile?: boolean; dpr?: number },
+  ): Promise<void> {
+    if (mode === "auto") {
+      this.patchStatus({ viewportMode: "auto", mobile: false });
+      const primary = this.primaryActiveViewer();
+      if (primary) {
+        await this.setViewport({ width: primary.width, height: primary.height }, primary.dpr, false);
+      } else {
+        await this.setViewport(this.initialConfig.viewport, 2, false);
+      }
+      return;
+    }
+    if (!options) return;
+    this.patchStatus({ viewportMode: "fixed" });
+    await this.setViewport(
+      { width: options.width, height: options.height },
+      options.dpr ?? 2,
+      options.mobile ?? false,
+    );
+  }
+
+  async setColorScheme(colorScheme: ColorScheme): Promise<void> {
+    if (this._status.colorScheme !== colorScheme) {
+      this.patchStatus({ colorScheme });
+    }
+    await this.applyColorScheme(colorScheme);
+  }
+
+  // -------------------------------------------------------------------------
+  // Internal helpers
+  // -------------------------------------------------------------------------
+
+  private async applyViewportConfig(config: BrowserViewportConfig): Promise<void> {
+    if (config === null) {
+      await this.setViewportMode("auto");
+      return;
+    }
+    const preset = config.preset ? VIEWPORT_PRESETS[config.preset] : null;
+    const width = config.width ?? preset?.width;
+    const height = config.height ?? preset?.height;
+    if (width === undefined || height === undefined) {
+      throw new BrowserError("invalid_argument", "Provide either viewport.preset or both viewport.width and viewport.height.");
+    }
+    const mobile = config.mobile ?? preset?.mobile ?? false;
+    const dpr = config.deviceScaleFactor ?? preset?.dpr ?? 2;
+    await this.setViewportMode("fixed", { width, height, mobile, dpr });
+  }
+
+  private async applyColorScheme(colorScheme: ColorScheme): Promise<void> {
+    const features = colorScheme === "no-preference"
+      ? []
+      : [{ name: "prefers-color-scheme", value: colorScheme }];
+    if (this.surface) {
+      await this.surface.cdp("Emulation.setEmulatedMedia", { features }).catch(() => {});
+      return;
+    }
+    if (this.cdp) {
+      await this.cdp.send("Emulation.setEmulatedMedia", { features }).catch(() => {});
+    }
+  }
+
+  private async clearCurrentOriginStorage(target: "cookies" | "storage" | "all"): Promise<void> {
+    const currentUrl = this._status.url;
+    let origin: string | null = null;
+    try {
+      const parsed = new URL(currentUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") origin = parsed.origin;
+    } catch {
+      /* about:blank or invalid */
+    }
+    const sendCdp = async <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T | null> => {
+      try {
+        if (this.surface) return (await this.surface.cdp(method, params as Record<string, never>)) as unknown as T;
+        if (this.cdp) return (await this.cdp.send(method as never, params as never)) as unknown as T;
+      } catch {
+        /* Ignore unsupported CDP command. */
+      }
+      return null;
+    };
+
+    if ((target === "storage" || target === "all") && origin) {
+      await sendCdp("Storage.clearDataForOrigin", {
+        origin,
+        storageTypes: "appcache,cache_storage,indexeddb,local_storage,service_workers,websql",
+      });
+      await this.evalInternalScript("(() => { try { sessionStorage.clear(); } catch {} return true; })()").catch(() => {});
+    }
+    if ((target === "cookies" || target === "all") && origin) {
+      const res = await sendCdp<{ cookies?: Array<{ name: string; domain?: string; path?: string }> }>("Network.getCookies", { urls: [currentUrl] });
+      for (const cookie of res?.cookies ?? []) {
+        await sendCdp("Network.deleteCookies", {
+          name: cookie.name,
+          url: currentUrl,
+          ...(cookie.domain ? { domain: cookie.domain } : {}),
+          ...(cookie.path ? { path: cookie.path } : {}),
+        });
+      }
+    }
+  }
+
+  private async collectPageMeta(): Promise<{
+    url: string;
+    title: string;
+    viewport: Viewport;
+    viewportMode: ViewportMode;
+    consoleErrors: number;
+    networkErrors: number;
+    lastDialog: string | null;
+  }> {
+    let url = this._status.url;
+    let title = this._status.title;
+    if (this.surface) {
+      url = await evalOnSurface<string>(this.surface, "location.href").catch(() => url);
+      title = await evalOnSurface<string>(this.surface, "document.title").catch(() => title);
+    } else if (this.lease && !this.lease.page.isClosed()) {
+      url = this.lease.page.url();
+      title = await this.lease.page.title().catch(() => title);
+    }
+    return {
+      url,
+      title,
+      viewport: { ...this._status.viewport },
+      viewportMode: this._status.viewportMode,
+      consoleErrors: this._status.errorCount,
+      networkErrors: this._status.networkErrorCount,
+      lastDialog: this._status.lastDialog,
+    };
+  }
+
+  private async evalInternalScript<T>(script: string, refForError?: string): Promise<T> {
+    try {
+      if (this.surface) {
+        return await evalOnSurface<T>(this.surface, script);
+      }
+      if (this.cdp) {
+        const res = await this.cdp.send("Runtime.evaluate", {
+          expression: script,
+          awaitPromise: true,
+          returnByValue: true,
+        }) as { result?: { value?: unknown }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
+        if (res.exceptionDetails) {
+          throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || "Script error");
+        }
+        return res.result?.value as T;
+      }
+      const page = this.lease?.page;
+      if (!page || page.isClosed()) throw new BrowserError("page_unavailable", "The browser page is not open.");
+      return (await page.evaluate(script)) as T;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes("STALE_REF:")) {
+        throw new BrowserError("stale_ref", `Element ref "${refForError ?? ""}" is not available or detached. Call read to obtain fresh refs.`);
+      }
+      if (error instanceof BrowserError) throw error;
+      throw new BrowserError("action_failed", msg);
+    }
+  }
+
+  private buildNavigateResult(action: string, status: number | null): z.infer<typeof BrowserNavigate.schema> {
+    return {
+      action,
+      url: this._status.url,
+      title: this._status.title,
+      status,
+      viewport: { ...this._status.viewport },
+      viewportMode: this._status.viewportMode,
+      mobile: this._status.mobile,
+      colorScheme: this._status.colorScheme,
+      canGoBack: this._status.canGoBack,
+      canGoForward: this._status.canGoForward,
+      consoleErrors: this._status.errorCount,
+      networkErrors: this._status.networkErrorCount,
+    };
+  }
+
+  private buildActResult(
+    action: string,
+    beforeUrl: string,
+    url: string,
+    title: string,
+    beforeConsoleId: number,
+    beforeNetworkId: number,
+  ): z.infer<typeof BrowserAct.schema> {
+    const newConsoleErrors = this.consoleEntries
+      .filter(entry => entry.id > beforeConsoleId && (entry.level === "error" || entry.level === "pageerror"))
+      .slice(-5)
+      .map(entry => entry.text);
+    const newNetworkErrors = this.networkEntries
+      .filter(entry => entry.id > beforeNetworkId && (entry.error !== null || (entry.status !== null && entry.status >= 400)))
+      .slice(-5)
+      .map(entry => `[#${entry.id}] ${entry.method} ${entry.error ?? entry.status} ${entry.url}`);
+    return {
+      action,
+      url,
+      title,
+      navigated: url !== beforeUrl,
+      dialog: this.lastActDialog,
+      newConsoleErrors,
+      newNetworkErrors,
+    };
+  }
+
+  private getNetworkIdleSnapshot(): NetworkIdleSnapshot {
+    let inFlight = 0;
+    for (const type of this.inFlightRequests.values()) {
+      if (!isStreamingResourceType(type)) inFlight++;
+    }
+    return { inFlight, lastActivityAt: this.lastNetworkActivityAt };
+  }
+
+  private async waitForNonStreamingIdle(timeoutMs: number, signal: AbortSignal): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      signal.throwIfAborted();
+      const snap = this.getNetworkIdleSnapshot();
+      if (snap.inFlight === 0 && Date.now() - snap.lastActivityAt >= NETWORK_IDLE_QUIET_MS) {
+        return;
+      }
+      if (Date.now() >= deadline) {
+        throw new BrowserError("timeout", `Timed out after ${timeoutMs}ms waiting for network idle.`);
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, 100);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new BrowserError("cancelled", "The browser operation was cancelled."));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  }
+
+  private waitForNetworkRequest(
+    predicate: (entry: { url: string; status: number | null; ok: boolean | null; error: string | null }) => boolean,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<{ url: string; status: number | null }> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        this.networkWaiters.delete(waiter);
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+      };
+      const waiter: NetworkWaiter = {
+        predicate,
+        resolve: hit => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(hit);
+        },
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new BrowserError("cancelled", "The browser operation was cancelled."));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new BrowserError("timeout", `Timed out after ${timeoutMs}ms waiting for matching network request.`));
+      }, timeoutMs);
+
+      this.networkWaiters.add(waiter);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private notifyNetworkWaiters(entry: NetworkEntry): void {
+    if (this.networkWaiters.size === 0) return;
+    for (const waiter of [...this.networkWaiters]) {
+      if (waiter.predicate(entry)) {
+        waiter.resolve({ url: entry.url, status: entry.status });
+      }
+    }
+  }
+
+  private async pollExpressionOnPlaywright(page: Page, expression: string, timeoutMs: number, signal: AbortSignal): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    const wrapped = buildEvalWrapper(expression);
+    const checkScript = `(async () => {
+      const raw = await ${wrapped};
+      if (raw === "undefined" || raw === "null" || raw === "false" || raw === "0" || raw === '""') return false;
+      return true;
+    })()`;
+    while (true) {
+      signal.throwIfAborted();
+      try {
+        let truthy = false;
+        if (this.cdp) {
+          const res = await this.cdp.send("Runtime.evaluate", {
+            expression: checkScript,
+            awaitPromise: true,
+            returnByValue: true,
+          }) as { result?: { value?: unknown }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
+          if (res.exceptionDetails) {
+            throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || "Expression error");
+          }
+          truthy = Boolean(res.result?.value);
+        } else {
+          truthy = Boolean(await page.evaluate(checkScript));
+        }
+        if (truthy) return;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!msg.includes("Execution context was destroyed") && !msg.includes("Cannot find context")) {
+          throw error;
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new BrowserError("timeout", `Timed out after ${timeoutMs}ms waiting for expression.`);
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+
+  private async resolvePlaywrightPoint(
+    page: Page,
+    ref: string | undefined,
+    selector: string | undefined,
+    x: number | undefined,
+    y: number | undefined,
+  ): Promise<{ x: number; y: number } | null> {
+    if (ref || selector) {
+      return this.withTargetLocator(page, ref, selector, async loc => {
+        await loc.scrollIntoViewIfNeeded({ timeout: 10_000 });
+        const box = await loc.boundingBox();
+        if (!box) throw new BrowserError("action_failed", `Target (${ref ?? selector}) has no bounding box.`);
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      });
+    }
+    if (x !== undefined && y !== undefined) return { x, y };
+    return null;
   }
 
   // -------------------------------------------------------------------------
@@ -736,14 +1338,16 @@ export class BrowserPageSession {
 
   private async launchPage(): Promise<void> {
     const activeViewer = this.primaryActiveViewer();
-    const initialViewport: Viewport = activeViewer
-      ? {
-          width: Math.max(200, Math.min(3840, activeViewer.width)),
-          height: Math.max(160, Math.min(2160, activeViewer.height)),
-        }
-      : this._status.viewport;
-    if (activeViewer) {
-      this.dpr = Math.max(1, Math.min(2, activeViewer.dpr));
+    const initialViewport: Viewport = this._status.viewportMode === "fixed"
+      ? this._status.viewport
+      : activeViewer
+        ? {
+            width: Math.max(200, Math.min(3840, activeViewer.width)),
+            height: Math.max(160, Math.min(2160, activeViewer.height)),
+          }
+        : this._status.viewport;
+    if (this._status.viewportMode === "auto" && activeViewer) {
+      this.dpr = Math.max(1, Math.min(3, activeViewer.dpr));
     }
     this.patchStatus({ state: "starting", error: null, viewport: initialViewport });
 
@@ -753,7 +1357,6 @@ export class BrowserPageSession {
       const initialUrl = targetUrl && targetUrl !== "about:blank" ? normalizeUrl(targetUrl) : "about:blank";
       let surface: WebSurface;
       try {
-        // Bootstrap on about:blank so LiveSurface streaming starts BEFORE remote navigation paints.
         surface = await this.webSurfaces.create({
           partition: "shared",
           url: "about:blank",
@@ -775,13 +1378,19 @@ export class BrowserPageSession {
       this.onAliveChanged(true);
       this.surfaceUnsub = surface.onEvent(event => this.handleHostSurfaceEvent(event));
 
-      // Wire CDP diagnostics, dialog handling, and IME anchor tracking.
+      // Wire CDP diagnostics, dialog handling, emulation, and IME anchor tracking.
       await surface.cdp("Runtime.enable").catch(() => {});
       await surface.cdp("Network.enable").catch(() => {});
       await surface.cdp("Page.enable").catch(() => {});
       await surface.cdp("Runtime.addBinding", { name: IME_BINDING }).catch(() => {});
       await surface.cdp("Page.addScriptToEvaluateOnNewDocument", { source: PAGE_INTERACTION_SCRIPT }).catch(() => {});
       await surface.cdp("Runtime.evaluate", { expression: PAGE_INTERACTION_SCRIPT }).catch(() => {});
+      if (this._status.mobile) {
+        await surface.cdp("Emulation.setTouchEmulationEnabled", { enabled: true }).catch(() => {});
+      }
+      if (this._status.colorScheme !== "no-preference") {
+        await this.applyColorScheme(this._status.colorScheme);
+      }
 
       this.broadcastSurfaceId(surface.id);
       await this.syncStream(true);
@@ -789,7 +1398,7 @@ export class BrowserPageSession {
       if (initialUrl !== "about:blank") {
         this.patchStatus({ state: "navigating", url: initialUrl, error: null, engineAvailable: true });
         try {
-          await surface.navigate(initialUrl);
+          await surface.navigate(initialUrl, { waitUntil: "domcontentloaded", timeoutMs: 30_000 });
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           this.patchStatus({ state: "ready", error: message, engineAvailable: true });
@@ -837,10 +1446,13 @@ export class BrowserPageSession {
       this.cdp.on("Runtime.bindingCalled", payload => {
         this.handleRuntimeBinding(payload.name, payload.payload);
       });
-      if (activeViewer) {
+      if (this._status.viewportMode === "auto" && activeViewer) {
         this.dpr = Math.max(1, Math.min(2, activeViewer.dpr));
       }
-      await this.applyDeviceMetrics(initialViewport, this.dpr);
+      await this.applyDeviceMetrics(initialViewport, this.dpr, this._status.mobile);
+      if (this._status.colorScheme !== "no-preference") {
+        await this.applyColorScheme(this._status.colorScheme);
+      }
       await page.evaluate(PAGE_INTERACTION_SCRIPT).catch(() => {});
     } catch (error) {
       this.logError("Failed to attach CDP session for browser page.", error);
@@ -876,6 +1488,9 @@ export class BrowserPageSession {
         }
         return;
       case "navigated":
+        if (typeof event.status === "number") {
+          this.lastMainFrameStatus = event.status;
+        }
         this.patchStatus({ url: event.url, canGoBack: event.canGoBack, canGoForward: event.canGoForward });
         return;
       case "title":
@@ -904,6 +1519,7 @@ export class BrowserPageSession {
           this.surfaceUnsub = null;
           this.hostStreamTarget = "none";
           this.hostRequestMap.clear();
+          this.inFlightRequests.clear();
           this.onAliveChanged(false);
           this.broadcastSurfaceId(null);
           if (!this.disposed) {
@@ -943,51 +1559,90 @@ export class BrowserPageSession {
       const type = typeof params.type === "string" ? params.type : "log";
       const args = Array.isArray(params.args) ? params.args : [];
       const text = args
-        .map(a => {
-          const item = a as { value?: unknown; description?: string; type?: string };
-          if (item.value !== undefined) return typeof item.value === "string" ? item.value : JSON.stringify(item.value);
-          return item.description ?? item.type ?? "";
-        })
+        .map(item => formatCdpRemoteObject(item as CdpRemoteObject))
         .join(" ")
         .slice(0, 2000);
-      this.pushConsole({ id: ++this.logSeq, timestamp: Date.now(), level: type, text, location: null });
+      const location = formatCdpLocation(params.stackTrace);
+      this.pushConsole({ id: ++this.logSeq, timestamp: Date.now(), level: type, text, location });
       return;
     }
     if (method === "Runtime.exceptionThrown") {
-      const details = params.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
+      const details = params.exceptionDetails as {
+        text?: string;
+        url?: string;
+        lineNumber?: number;
+        columnNumber?: number;
+        stackTrace?: unknown;
+        exception?: { description?: string };
+      } | undefined;
       const text = (details?.exception?.description || details?.text || "Uncaught exception").slice(0, 2000);
-      this.pushConsole({ id: ++this.logSeq, timestamp: Date.now(), level: "pageerror", text, location: null });
+      let location = formatCdpLocation(details?.stackTrace);
+      if (!location && details?.url) {
+        const line = typeof details.lineNumber === "number" ? details.lineNumber + 1 : null;
+        const col = typeof details.columnNumber === "number" ? details.columnNumber + 1 : null;
+        location = line !== null ? `${details.url}:${line}${col !== null ? `:${col}` : ""}` : details.url;
+      }
+      this.pushConsole({ id: ++this.logSeq, timestamp: Date.now(), level: "pageerror", text, location });
       return;
     }
     if (method === "Network.requestWillBeSent") {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
-      const req = params.request as { method?: string; url?: string } | undefined;
+      const req = params.request as { method?: string; url?: string; headers?: unknown; postData?: string } | undefined;
       if (!requestId || !req) return;
+      const resourceType = typeof params.type === "string" ? params.type.toLowerCase() : "other";
       const id = ++this.logSeq;
-      this.hostRequestMap.set(requestId, { id, start: Date.now() });
+      this.hostRequestMap.set(requestId, { id, start: Date.now(), resourceType });
+      this.inFlightRequests.set(requestId, resourceType);
+      this.lastNetworkActivityAt = Date.now();
       if (this.hostRequestMap.size > MAX_LOG_ENTRIES * 2) {
         const oldest = this.hostRequestMap.keys().next().value;
-        if (oldest) this.hostRequestMap.delete(oldest);
+        if (oldest) {
+          this.hostRequestMap.delete(oldest);
+          this.inFlightRequests.delete(oldest);
+        }
       }
-      this.pushNetwork({
-        id,
-        timestamp: Date.now(),
-        method: req.method ?? "GET",
-        url: (req.url ?? "").slice(0, 2000),
-        resourceType: typeof params.type === "string" ? params.type.toLowerCase() : "other",
-        status: null,
-        ok: null,
-        error: null,
-        durationMs: null,
-      });
+      const postData = typeof req.postData === "string" ? req.postData.slice(0, MAX_REQUEST_BODY_CHARS) : null;
+      this.pushNetwork(
+        {
+          id,
+          timestamp: Date.now(),
+          method: req.method ?? "GET",
+          url: (req.url ?? "").slice(0, 2000),
+          resourceType,
+          status: null,
+          ok: null,
+          error: null,
+          durationMs: null,
+        },
+        {
+          cdpRequestId: requestId,
+          statusText: null,
+          mimeType: null,
+          requestHeaders: normalizeHeaders(req.headers),
+          requestBody: postData,
+          responseHeaders: {},
+          responseBody: null,
+          bodyTruncated: false,
+          bodyFetched: false,
+        },
+      );
       return;
     }
     if (method === "Network.responseReceived") {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
       const info = this.hostRequestMap.get(requestId);
-      const res = params.response as { status?: number } | undefined;
+      const res = params.response as { status?: number; statusText?: string; headers?: unknown; mimeType?: string } | undefined;
       if (!info || !res || typeof res.status !== "number") return;
       const status = res.status;
+      if (info.resourceType === "document" && this.lastMainFrameStatus === null) {
+        this.lastMainFrameStatus = status;
+      }
+      const detail = this.networkDetails.get(info.id);
+      if (detail) {
+        detail.statusText = typeof res.statusText === "string" ? res.statusText : null;
+        detail.mimeType = typeof res.mimeType === "string" ? res.mimeType : null;
+        detail.responseHeaders = normalizeHeaders(res.headers);
+      }
       this.updateNetwork(info.id, entry => ({
         ...entry,
         status,
@@ -996,16 +1651,34 @@ export class BrowserPageSession {
       }));
       return;
     }
+    if (method === "Network.loadingFinished") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      if (requestId) {
+        this.inFlightRequests.delete(requestId);
+        this.lastNetworkActivityAt = Date.now();
+        const info = this.hostRequestMap.get(requestId);
+        if (info) {
+          const entry = this.networkEntries.find(item => item.id === info.id);
+          if (entry) this.notifyNetworkWaiters(entry);
+        }
+      }
+      return;
+    }
     if (method === "Network.loadingFailed") {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      this.inFlightRequests.delete(requestId);
+      this.lastNetworkActivityAt = Date.now();
       const info = this.hostRequestMap.get(requestId);
       if (!info) return;
-      this.updateNetwork(info.id, entry => ({
+      const errorText = typeof params.errorText === "string" ? params.errorText : "failed";
+      const canceled = params.canceled === true || errorText === "net::ERR_ABORTED";
+      const updated = this.updateNetwork(info.id, entry => ({
         ...entry,
-        ok: false,
-        error: typeof params.errorText === "string" ? params.errorText : "failed",
+        ok: canceled ? null : false,
+        error: errorText,
         durationMs: Date.now() - info.start,
       }));
+      if (updated) this.notifyNetworkWaiters(updated);
     }
   }
 
@@ -1046,6 +1719,7 @@ export class BrowserPageSession {
     this.gopCache = [];
     this.screencastSpec = null;
     this.cdp = null;
+    this.inFlightRequests.clear();
     const wasAlive = this.lease !== null;
     this.lease = null;
     if (wasAlive) this.onAliveChanged(false);
@@ -1097,38 +1771,88 @@ export class BrowserPageSession {
     });
     page.on("request", request => {
       const id = ++this.logSeq;
-      this.requestStarts.set(request, { id, start: Date.now() });
-      this.pushNetwork({
-        id,
-        timestamp: Date.now(),
-        method: request.method(),
-        url: request.url().slice(0, 2000),
-        resourceType: request.resourceType(),
-        status: null,
-        ok: null,
-        error: null,
-        durationMs: null,
-      });
+      const key = `pw-${id}`;
+      const resourceType = request.resourceType();
+      this.requestStarts.set(request, { id, start: Date.now(), key, resourceType });
+      this.inFlightRequests.set(key, resourceType);
+      this.lastNetworkActivityAt = Date.now();
+      const postData = request.postData();
+      this.pushNetwork(
+        {
+          id,
+          timestamp: Date.now(),
+          method: request.method(),
+          url: request.url().slice(0, 2000),
+          resourceType,
+          status: null,
+          ok: null,
+          error: null,
+          durationMs: null,
+        },
+        {
+          statusText: null,
+          mimeType: null,
+          requestHeaders: normalizeHeaders(request.headers()),
+          requestBody: postData ? postData.slice(0, MAX_REQUEST_BODY_CHARS) : null,
+          responseHeaders: {},
+          responseBody: null,
+          bodyTruncated: false,
+          bodyFetched: false,
+        },
+      );
     });
     page.on("response", response => {
       const info = this.requestStarts.get(response.request());
       if (!info) return;
+      const headers = normalizeHeaders(response.headers());
+      const contentType = headers["content-type"] ?? headers["Content-Type"] ?? null;
+      const mimeType = contentType ? contentType.split(";")[0]?.trim() ?? null : null;
+      const detail = this.networkDetails.get(info.id);
+      if (detail) {
+        detail.statusText = response.statusText() || null;
+        detail.mimeType = mimeType;
+        detail.responseHeaders = headers;
+      }
       this.updateNetwork(info.id, entry => ({
         ...entry,
         status: response.status(),
         ok: response.ok(),
         durationMs: Date.now() - info.start,
       }));
+      if (detail && isTextMime(mimeType, info.resourceType)) {
+        detail.bodyFetched = true;
+        void response.text().then(body => {
+          if (body.length > MAX_RESPONSE_BODY_CHARS) {
+            detail.responseBody = body.slice(0, MAX_RESPONSE_BODY_CHARS);
+            detail.bodyTruncated = true;
+          } else {
+            detail.responseBody = body;
+          }
+        }).catch(() => {});
+      }
+    });
+    page.on("requestfinished", request => {
+      const info = this.requestStarts.get(request);
+      if (!info) return;
+      this.inFlightRequests.delete(info.key);
+      this.lastNetworkActivityAt = Date.now();
+      const entry = this.networkEntries.find(item => item.id === info.id);
+      if (entry) this.notifyNetworkWaiters(entry);
     });
     page.on("requestfailed", request => {
       const info = this.requestStarts.get(request);
       if (!info) return;
-      this.updateNetwork(info.id, entry => ({
+      this.inFlightRequests.delete(info.key);
+      this.lastNetworkActivityAt = Date.now();
+      const errorText = request.failure()?.errorText ?? "failed";
+      const canceled = errorText === "net::ERR_ABORTED";
+      const updated = this.updateNetwork(info.id, entry => ({
         ...entry,
-        ok: false,
-        error: request.failure()?.errorText ?? "failed",
+        ok: canceled ? null : false,
+        error: errorText,
         durationMs: Date.now() - info.start,
       }));
+      if (updated) this.notifyNetworkWaiters(updated);
     });
   }
 
@@ -1188,7 +1912,7 @@ export class BrowserPageSession {
         this.viewers.set(viewer, {
           width: Math.max(0, Math.round(message.width)),
           height: Math.max(0, Math.round(message.height)),
-          dpr: Math.max(1, Math.min(2, message.dpr || 1)),
+          dpr: Math.max(1, Math.min(3, message.dpr || 1)),
           active: message.active,
           codecs: message.codecs ?? prev?.codecs ?? [],
           liveSurface: message.liveSurface ?? prev?.liveSurface ?? false,
@@ -1204,7 +1928,6 @@ export class BrowserPageSession {
         return;
       }
       case "ack":
-        // Pipelined screencast ACKs immediately on dispatch; keep handler as a safe no-op for older clients.
         return;
       case "keyframe":
         if (this.videoSpec) {
@@ -1214,13 +1937,28 @@ export class BrowserPageSession {
       case "viewport":
         await this.setViewport({ width: message.width, height: message.height });
         return;
+      case "viewport-mode":
+        if (message.mode === "auto") {
+          await this.setViewportMode("auto");
+        } else {
+          await this.setViewportMode("fixed", {
+            width: message.width,
+            height: message.height,
+            mobile: message.mobile,
+            dpr: message.dpr,
+          });
+        }
+        return;
+      case "color-scheme":
+        await this.setColorScheme(message.colorScheme);
+        return;
       case "navigate": {
         const normalized = normalizeUrl(message.url);
         this.patchStatus({ url: normalized, error: null });
         if (this.surface) {
           this.patchStatus({ state: "navigating", error: null });
           try {
-            await this.surface.navigate(normalized);
+            await this.surface.navigate(normalized, { waitUntil: "domcontentloaded", timeoutMs: 30_000 });
           } catch (error) {
             this.patchStatus({ state: "ready", error: error instanceof Error ? error.message : String(error) });
           }
@@ -1250,9 +1988,9 @@ export class BrowserPageSession {
           }
           this.patchStatus({ state: "navigating", error: null });
           try {
-            if (message.action === "back") await this.surface.goBack();
-            else if (message.action === "forward") await this.surface.goForward();
-            else await this.surface.reload();
+            if (message.action === "back") await this.surface.goBack({ waitUntil: "domcontentloaded", timeoutMs: 15_000 });
+            else if (message.action === "forward") await this.surface.goForward({ waitUntil: "domcontentloaded", timeoutMs: 15_000 });
+            else await this.surface.reload({ waitUntil: "domcontentloaded", ignoreCache: message.ignoreCache, timeoutMs: 30_000 });
           } catch (error) {
             this.patchStatus({ error: error instanceof Error ? error.message : String(error) });
           }
@@ -1270,7 +2008,12 @@ export class BrowserPageSession {
         try {
           if (message.action === "back") await page.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 });
           else if (message.action === "forward") await page.goForward({ waitUntil: "domcontentloaded", timeout: 15_000 });
-          else await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+          else if (message.ignoreCache && this.cdp) {
+            await this.cdp.send("Page.reload", { ignoreCache: true });
+            await page.waitForLoadState("domcontentloaded", { timeout: 30_000 });
+          } else {
+            await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+          }
         } catch (error) {
           this.patchStatus({ error: error instanceof Error ? error.message : String(error) });
         }
@@ -1405,7 +2148,6 @@ export class BrowserPageSession {
         chosen = viewer;
         continue;
       }
-      // Prefer larger surface (e.g. Detail Island over canvas card), breaking ties by most recent interaction/resize.
       const area = viewer.width * viewer.height;
       const chosenArea = chosen.width * chosen.height;
       if (area > chosenArea || (area === chosenArea && viewer.updatedAt > chosen.updatedAt)) {
@@ -1431,20 +2173,25 @@ export class BrowserPageSession {
     return null;
   }
 
-  private async applyDeviceMetrics(viewport: Viewport, dpr: number): Promise<void> {
+  private async applyDeviceMetrics(viewport: Viewport, dpr: number, mobile: boolean): Promise<void> {
     if (!this.cdp) return;
     await this.cdp.send("Emulation.setDeviceMetricsOverride", {
       width: viewport.width,
       height: viewport.height,
       deviceScaleFactor: dpr,
-      mobile: false,
+      mobile,
     }).catch(() => {});
+    await this.cdp.send("Emulation.setTouchEmulationEnabled", { enabled: mobile }).catch(() => {});
   }
 
   private async syncViewportFromViewers(): Promise<void> {
+    if (this._status.viewportMode === "fixed") {
+      await this.syncStream();
+      return;
+    }
     const primary = this.primaryActiveViewer();
     if (primary) {
-      await this.setViewport({ width: primary.width, height: primary.height }, primary.dpr);
+      await this.setViewport({ width: primary.width, height: primary.height }, primary.dpr, false);
     } else {
       await this.syncStream();
     }
@@ -1481,7 +2228,7 @@ export class BrowserPageSession {
 
     const codec = this.negotiateVideoCodec();
     if (codec && this.lease.tabId !== null && this.lease.videoBridge) {
-      const dpr = Math.max(1, Math.min(2, primary.dpr));
+      const dpr = Math.max(1, Math.min(2, this._status.viewportMode === "fixed" ? this.dpr : primary.dpr));
       const desired: VideoStreamSpec = {
         tabId: this.lease.tabId,
         codedWidth: alignEven(this._status.viewport.width * dpr, 200, 3840),
@@ -1527,7 +2274,6 @@ export class BrowserPageSession {
         this.videoSpec = desired;
         return;
       }
-      // Fall back seamlessly to pipelined CDP Screencast if hardware capture failed.
       this.videoFailed = true;
       await this.stopVideoStream();
     } else {
@@ -1596,7 +2342,7 @@ export class BrowserPageSession {
   private computeScreencastSpec(quality: number): ScreencastSpec | null {
     const primary = this.primaryActiveViewer();
     if (!primary) return null;
-    const dpr = Math.max(1, Math.min(2, primary.dpr));
+    const dpr = Math.max(1, Math.min(2, this._status.viewportMode === "fixed" ? this.dpr : primary.dpr));
     return {
       maxWidth: Math.max(200, Math.min(4096, Math.round(this._status.viewport.width * dpr))),
       maxHeight: Math.max(160, Math.min(4096, Math.round(this._status.viewport.height * dpr))),
@@ -1657,7 +2403,6 @@ export class BrowserPageSession {
   }
 
   private handleScreencastFrame(payload: { data: string; sessionId: number; metadata?: { deviceWidth?: number; deviceHeight?: number } }): void {
-    // Pipelined ACK: acknowledge immediately so Chromium can encode the next frame while the renderer decodes this one.
     void this.cdp?.send("Page.screencastFrameAck", { sessionId: payload.sessionId }).catch(() => {});
 
     const activeViewers = [...this.viewers.entries()].filter(([, state]) => state.active);
@@ -1676,7 +2421,6 @@ export class BrowserPageSession {
       }
     }
 
-    // Adaptive motion/crisp quality: lower JPEG quality during sustained motion, then snap a crisp frame on settle.
     const now = Date.now();
     const delta = now - this.lastScreencastFrameAt;
     this.lastScreencastFrameAt = now;
@@ -1733,29 +2477,44 @@ export class BrowserPageSession {
   ): Promise<T> {
     if (ref) {
       const token = `${ref}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const found = await page.evaluate(
+      const lookup = await page.evaluate(
         ({ storeKey, attr, targetRef, value }: { storeKey: string; attr: string; targetRef: string; value: string }) => {
           const map = (globalThis as Record<string, unknown>)[storeKey];
-          if (!(map instanceof Map)) return false;
+          if (!(map instanceof Map)) return { found: false, inSubframe: false };
           const weak = map.get(targetRef) as WeakRef<Element> | undefined;
           const el = weak?.deref();
-          if (!el || !el.isConnected) return false;
+          if (!el || !el.isConnected) return { found: false, inSubframe: false };
           el.setAttribute(attr, value);
-          return true;
+          return { found: true, inSubframe: el.ownerDocument !== document };
         },
         { storeKey: REF_STORE_KEY, attr: TRANSIENT_REF_ATTR, targetRef: ref, value: token },
       );
-      if (!found) {
+      if (!lookup.found) {
         throw new BrowserError("stale_ref", `Element ref "${ref}" is not available or detached. Call read to obtain fresh refs.`);
       }
+      const attrSelector = `[${TRANSIENT_REF_ATTR}="${token}"]`;
       try {
-        return await run(page.locator(`[${TRANSIENT_REF_ATTR}="${token}"]`).first());
+        if (lookup.inSubframe) {
+          for (const frame of page.frames()) {
+            const loc = frame.locator(attrSelector).first();
+            if ((await loc.count().catch(() => 0)) > 0) {
+              return await run(loc);
+            }
+          }
+        }
+        return await run(page.locator(attrSelector).first());
       } finally {
         await page.evaluate(
-          ({ attr, value }: { attr: string; value: string }) => {
+          ({ storeKey, attr, targetRef, value }: { storeKey: string; attr: string; targetRef: string; value: string }) => {
+            const map = (globalThis as Record<string, unknown>)[storeKey];
+            const el = map instanceof Map ? (map.get(targetRef) as WeakRef<Element> | undefined)?.deref() : null;
+            if (el?.getAttribute(attr) === value) {
+              el.removeAttribute(attr);
+              return;
+            }
             document.querySelector(`[${attr}="${value}"]`)?.removeAttribute(attr);
           },
-          { attr: TRANSIENT_REF_ATTR, value: token },
+          { storeKey: REF_STORE_KEY, attr: TRANSIENT_REF_ATTR, targetRef: ref, value: token },
         ).catch(() => {});
       }
     }
@@ -1787,26 +2546,33 @@ export class BrowserPageSession {
     this.broadcastLogs();
   }
 
-  private pushNetwork(entry: NetworkEntry): void {
+  private pushNetwork(entry: NetworkEntry, detail: InternalNetworkDetail): void {
     this.networkEntries.push(entry);
+    this.networkDetails.set(entry.id, detail);
     if (this.networkEntries.length > MAX_LOG_ENTRIES) {
+      const dropped = this.networkEntries.slice(0, this.networkEntries.length - MAX_LOG_ENTRIES);
+      for (const item of dropped) this.networkDetails.delete(item.id);
       this.networkEntries = this.networkEntries.slice(-MAX_LOG_ENTRIES);
     }
     this.syncLogCounts();
     this.broadcastLogs();
   }
 
-  private updateNetwork(id: number, updater: (entry: NetworkEntry) => NetworkEntry): void {
+  private updateNetwork(id: number, updater: (entry: NetworkEntry) => NetworkEntry): NetworkEntry | null {
     const idx = this.networkEntries.findIndex(item => item.id === id);
-    if (idx === -1) return;
-    this.networkEntries[idx] = updater(this.networkEntries[idx]!);
+    if (idx === -1) return null;
+    const next = updater(this.networkEntries[idx]!);
+    this.networkEntries[idx] = next;
     this.syncLogCounts();
     this.broadcastLogs();
+    return next;
   }
 
   private syncLogCounts(): void {
     const errorCount = this.consoleEntries.filter(e => e.level === "error" || e.level === "pageerror").length;
-    const networkErrorCount = this.networkEntries.filter(e => e.error !== null || (e.status !== null && e.status >= 400)).length;
+    const networkErrorCount = this.networkEntries.filter(e =>
+      (e.error !== null && e.error !== "net::ERR_ABORTED") || (e.status !== null && e.status >= 400),
+    ).length;
     this.patchStatus({
       consoleCount: this.consoleEntries.length,
       errorCount,

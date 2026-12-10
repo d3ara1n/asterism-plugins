@@ -107,7 +107,8 @@ function ReadBody({ result }: ToolRenderProps<z.infer<typeof BrowserRead.schema>
       <div className="type-caption flex flex-wrap gap-3">
         <span>{data.source}</span>
         <span className="type-code">{data.url}</span>
-        <span className="tabular-nums">{data.viewport.width}×{data.viewport.height}</span>
+        <span className="tabular-nums">{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
+        {data.totalCount !== undefined && <span className="tabular-nums">{data.totalCount} entries</span>}
       </div>
       <ToolScrollArea label="Page content">
         <pre className="type-code m-0 whitespace-pre-wrap break-words text-xs">{data.content || "(empty)"}</pre>
@@ -164,7 +165,8 @@ function SeeBody({ result }: ToolRenderProps<z.infer<typeof BrowserSee.schema>>)
       </div>
       <div className="type-caption flex flex-wrap gap-3">
         <span className="type-code">{data.url}</span>
-        <span className="tabular-nums">{data.viewport.width}×{data.viewport.height}</span>
+        <span className="tabular-nums">{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
+        {data.target && <span className="type-code">{data.target}</span>}
       </div>
     </div>
   );
@@ -175,9 +177,11 @@ function NavigateBody({ result }: ToolRenderProps<z.infer<typeof BrowserNavigate
   if (!data) return null;
   return (
     <div className="type-caption flex flex-wrap gap-3">
+      <span>{data.action}</span>
       <span className="type-code">{data.url}</span>
       {data.status !== null && <span className="tabular-nums">HTTP {data.status}</span>}
-      <span className="tabular-nums">{data.viewport.width}×{data.viewport.height}</span>
+      <span className="tabular-nums">{data.viewport.width}×{data.viewport.height} ({data.viewportMode})</span>
+      {data.colorScheme !== "no-preference" && <span>{data.colorScheme}</span>}
     </div>
   );
 }
@@ -227,7 +231,16 @@ const navHeader = makeToolHeader("tool.navigate", ({ args }) => {
   if (args && typeof args === "object" && !Array.isArray(args)) {
     const rec = args as Record<string, unknown>;
     if (typeof rec.url === "string") return rec.url;
-    if (typeof rec.action === "string") return rec.action;
+    if (rec.viewport === null) return "resize auto";
+    if (rec.viewport && typeof rec.viewport === "object" && !Array.isArray(rec.viewport)) {
+      const vp = rec.viewport as Record<string, unknown>;
+      if (typeof vp.preset === "string") return `resize ${vp.preset}`;
+      if (typeof vp.width === "number" && typeof vp.height === "number") return `resize ${vp.width}×${vp.height}`;
+    }
+    if (typeof rec.action === "string") {
+      return rec.ignoreCache === true ? `${rec.action} (no cache)` : rec.action;
+    }
+    if (typeof rec.colorScheme === "string") return `theme ${rec.colorScheme}`;
   }
   return undefined;
 });
@@ -236,7 +249,13 @@ const actHeader = makeToolHeader("tool.act", ({ args }) => {
   if (args && typeof args === "object" && !Array.isArray(args)) {
     const rec = args as Record<string, unknown>;
     const action = typeof rec.action === "string" ? rec.action : "";
-    const target = typeof rec.ref === "string" ? rec.ref : typeof rec.selector === "string" ? rec.selector : "";
+    const target = typeof rec.ref === "string"
+      ? rec.ref
+      : typeof rec.selector === "string"
+        ? rec.selector
+        : typeof rec.key === "string"
+          ? rec.key
+          : "";
     return [action, target].filter(Boolean).join(" ") || undefined;
   }
   return undefined;
@@ -249,9 +268,39 @@ const evalHeader = makeToolHeader("tool.eval", ({ args }) => {
   return undefined;
 });
 
-const readHeader = makeToolHeader("tool.read");
-const seeHeader = makeToolHeader("tool.see");
-const waitHeader = makeToolHeader("tool.wait");
+const readHeader = makeToolHeader("tool.read", ({ target }) => {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return "snapshot";
+  const rec = target as Record<string, unknown>;
+  const source = typeof rec.source === "string" ? rec.source : "snapshot";
+  if (source === "network" && typeof rec.requestId === "number") return `network #${rec.requestId}`;
+  const scope = typeof rec.ref === "string" ? rec.ref : typeof rec.selector === "string" ? rec.selector : "";
+  const qualifiers = [
+    scope,
+    rec.onlyErrors === true ? "errors" : "",
+    typeof rec.filter === "string" ? rec.filter : "",
+  ].filter(Boolean).join(" ");
+  return qualifiers ? `${source} ${qualifiers}` : source;
+});
+
+const seeHeader = makeToolHeader("tool.see", ({ target }) => {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return "viewport";
+  const rec = target as Record<string, unknown>;
+  if (typeof rec.ref === "string") return rec.ref;
+  if (typeof rec.selector === "string") return rec.selector;
+  return rec.fullPage === true ? "full page" : "viewport";
+});
+
+const waitHeader = makeToolHeader("tool.wait", ({ target }) => {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return "networkidle";
+  const rec = target as Record<string, unknown>;
+  if (typeof rec.requestUrl === "string") return `request ${rec.requestUrl}`;
+  if (typeof rec.selector === "string") return rec.selector;
+  if (typeof rec.text === "string") return `"${rec.text}"`;
+  if (typeof rec.url === "string") return `url ${rec.url}`;
+  if (typeof rec.expression === "string") return rec.expression;
+  if (typeof rec.loadState === "string") return rec.loadState;
+  return "networkidle";
+});
 
 export default defineRendererPlugin({
   modules: [

@@ -146,6 +146,7 @@ export function BrowserSettingsPage() {
     });
   };
 
+  const usingHost = engine?.activeSource === "host";
   const downloading = engine?.install.status === "downloading";
   const progressPct = engine?.install.progress !== null && engine?.install.progress !== undefined
     ? Math.round(engine.install.progress * 100)
@@ -155,6 +156,7 @@ export function BrowserSettingsPage() {
     <div className="flex flex-col gap-6 pb-6">
       <SettingsSection
         title={i18n.formatMessage(messages["settings.engineTitle"])}
+        hint={usingHost ? i18n.formatMessage(messages["settings.engineHostHint"]) : undefined}
         action={
           <div className="flex items-center gap-2">
             {downloading ? (
@@ -163,7 +165,7 @@ export function BrowserSettingsPage() {
                 {i18n.formatMessage(messages["settings.cancelInstall"])}
               </Button>
             ) : (
-              <StatefulButton type="button" size="sm" busy={busy && !saving} onClick={handleInstall}>
+              <StatefulButton type="button" size="sm" variant={usingHost ? "outline" : "default"} busy={busy && !saving} onClick={handleInstall}>
                 <Download />
                 {i18n.formatMessage(engine?.managedInstalled ? messages["settings.reinstall"] : messages["settings.install"])}
               </StatefulButton>
@@ -280,7 +282,9 @@ export function BrowserSettingsPage() {
           <SettingsRow
             label={
               engine ? (
-                <span className="font-mono text-xs font-normal break-all">{engine.profileDir}</span>
+                <span className="font-mono text-xs font-normal break-all">
+                  {usingHost ? i18n.formatMessage(messages["settings.profileHostPartition"]) : engine.profileDir}
+                </span>
               ) : (
                 <span className="type-caption flex items-center gap-2"><Spinner /></span>
               )

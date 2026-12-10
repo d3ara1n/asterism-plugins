@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -7,7 +8,28 @@ import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { ArrowLeft, ArrowRight, Globe, Network, Play, Power, RotateCw, Settings, Square, Terminal, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Globe,
+  Monitor,
+  Moon,
+  Network,
+  Play,
+  Power,
+  RotateCw,
+  Settings,
+  Smartphone,
+  Square,
+  Sun,
+  Tablet,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   CardHeader,
   useI18n,
@@ -34,6 +56,12 @@ import {
   IconButton,
   Input,
   ScrollArea,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Spinner,
   StatefulButton,
   cn,
   commonMessages,
@@ -41,13 +69,21 @@ import {
 import {
   ClearBrowserLogs,
   CloseBrowser,
+  EvalConsole,
+  GetNetworkDetail,
   StartBrowser,
+  VIEWPORT_PRESETS,
   type BrowserResourceState,
   type BrowserState,
+  type ColorScheme,
+  type NetworkDetail,
+  type Viewport,
+  type ViewportPresetId,
 } from "./contract.ts";
 import { PREFERRED_VIDEO_CODECS } from "./driver.ts";
 import { messages, namespace } from "./messages.ts";
 import { useBrowserLink, type BrowserFrame, type BrowserVideoChunk } from "./browser-link.ts";
+import { computeCanvasFit, mapClientToLogical, resolveViewportSelectionKey } from "./viewport-layout.ts";
 
 const STATE_TONES: Record<BrowserState, CardStatusTone> = {
   inactive: "neutral",
@@ -55,6 +91,12 @@ const STATE_TONES: Record<BrowserState, CardStatusTone> = {
   ready: "success",
   navigating: "progress",
   error: "error",
+};
+
+const NEXT_COLOR_SCHEME: Record<ColorScheme, ColorScheme> = {
+  "no-preference": "light",
+  light: "dark",
+  dark: "no-preference",
 };
 
 interface BrowserImageDecoder {
@@ -134,13 +176,16 @@ export function BrowserHeader({ data }: { data: BrowserResourceState }) {
       .finally(() => { setClosing(false); setConfirming(false); });
   };
 
+  const url = status.url || data.url;
+  const summaryText = status.title && status.title !== url ? `${status.title} · ${url}` : url;
+
   return (
     <CardHeader
       status={status.state === "inactive" ? undefined : {
         tone: STATE_TONES[status.state],
         label: i18n.formatMessage(messages[`state.${status.state}`]),
       }}
-      summary={<bdi className="font-mono">{status.url || data.url}</bdi>}
+      summary={<bdi className="font-mono">{summaryText}</bdi>}
       actions={
         <>
           <IconButton
@@ -190,7 +235,19 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imeRef = useRef<HTMLInputElement>(null);
-  const stageSizeRef = useRef({ width: data.viewport.width, height: data.viewport.height, dpr: 1 });
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
+    width: data.viewport.width,
+    height: data.viewport.height,
+  });
+  const stageSizeRef = useRef({ width: data.viewport.width, height: data.viewport.height, dpr: typeof window !== "undefined" ? Math.max(1, Math.min(3, window.devicePixelRatio || 1)) : 1 });
+  const viewportModeRef = useRef(status.viewportMode);
+  viewportModeRef.current = status.viewportMode;
+  const fixedViewportRef = useRef<Viewport>(status.viewport);
+  fixedViewportRef.current = status.viewport;
+  const getLogicalViewport = (): Viewport =>
+    viewportModeRef.current === "fixed"
+      ? fixedViewportRef.current
+      : { width: stageSizeRef.current.width, height: stageSizeRef.current.height };
   const statusStateRef = useRef<BrowserState>(status.state);
   statusStateRef.current = status.state;
   const composingRef = useRef(false);
@@ -205,16 +262,23 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
   const [urlFocused, setUrlFocused] = useState(false);
   const [starting, setStarting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [dismissedDialog, setDismissedDialog] = useState<string | null>(null);
 
   useEffect(() => {
     if (!urlFocused) setUrlDraft(status.url || data.url);
   }, [status.url, data.url, urlFocused]);
 
-  // Bind Chromium's real viewport 1:1 to the container's unscaled layout dimensions (immune to React Flow canvas zoom)
+  const canvasFit = useMemo(
+    () => computeCanvasFit(status.viewportMode, stageSize, status.viewport),
+    [status.viewportMode, stageSize, status.viewport],
+  );
+
+  // Track stage container's unscaled layout dimensions (immune to React Flow canvas zoom)
   // and advertise hardware-accelerated WebCodecs decoder support.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
+    const viewerId = Symbol("browser-viewer");
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let sentOnce = false;
@@ -229,8 +293,9 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       const w = Math.max(200, Math.round(stage.clientWidth));
       const h = Math.max(160, Math.round(stage.clientHeight));
       if (stage.clientWidth <= 0 || stage.clientHeight <= 0) return;
-      const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+      const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
       stageSizeRef.current = { width: w, height: h, dpr };
+      setStageSize(prev => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
 
       const nextCodecsKey = codecs.join(",");
       if (w === lastW && h === lastH && dpr === lastDpr && nextCodecsKey === codecsKey && sentOnce) return;
@@ -241,7 +306,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         lastDpr = dpr;
         codecsKey = nextCodecsKey;
         sentOnce = true;
-        link.send({ type: "viewer", width: w, height: h, dpr, active: true, codecs, liveSurface: hasLiveSurface });
+        link.updateViewer(viewerId, { width: w, height: h, dpr, active: true, codecs, liveSurface: hasLiveSurface });
       };
 
       if (timer) clearTimeout(timer);
@@ -265,7 +330,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       disposed = true;
       if (timer) clearTimeout(timer);
       observer.disconnect();
-      link.send({ type: "viewer", width: 0, height: 0, dpr: 1, active: false, liveSurface: hasLiveSurface });
+      link.updateViewer(viewerId, { width: 0, height: 0, dpr: 1, active: false, codecs: [], liveSurface: hasLiveSurface });
     };
   }, [link, hasLiveSurface]);
 
@@ -279,7 +344,6 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         frame.close();
       }
     });
-    // Request a fresh paint frame so static pages immediately render even after card <-> island swaps.
     link.send({ type: "refresh" });
     return unsubscribe;
   }, [app.liveSurface, hasLiveSurface, link, surfaceId]);
@@ -287,9 +351,10 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
   const drawSurfaceImage = (source: CanvasImageSource, logicalW: number, logicalH: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const { width: stageW, height: stageH, dpr } = stageSizeRef.current;
-    const targetW = Math.max(1, Math.round(stageW * dpr));
-    const targetH = Math.max(1, Math.round(stageH * dpr));
+    const dpr = stageSizeRef.current.dpr;
+    const vp = getLogicalViewport();
+    const targetW = Math.max(1, Math.round(vp.width * dpr));
+    const targetH = Math.max(1, Math.round(vp.height * dpr));
     const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) return;
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -298,6 +363,8 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, targetW, targetH);
     }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     const drawW = Math.round(logicalW * dpr);
     const drawH = Math.round(logicalH * dpr);
     ctx.drawImage(source, 0, 0, drawW, drawH);
@@ -459,7 +526,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     };
   }, [link]);
 
-  // Non-passive wheel listener with rAF coalescing and deltaMode normalization so scrolling never jitters the workbench.
+  // Non-passive wheel listener with rAF coalescing and deltaMode normalization.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -486,29 +553,27 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       event.preventDefault();
       event.stopPropagation();
 
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const { width, height } = stageSizeRef.current;
-      const x = Math.max(0, Math.min(width, Math.round(((event.clientX - rect.left) / rect.width) * width)));
-      const y = Math.max(0, Math.min(height, Math.round(((event.clientY - rect.top) / rect.height) * height)));
+      const vp = getLogicalViewport();
+      const coords = mapClientToLogical(event.clientX, event.clientY, canvas.getBoundingClientRect(), vp);
+      if (!coords) return;
 
       const scale = event.deltaMode === WheelEvent.DOM_DELTA_LINE
         ? 16
         : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
-          ? height
+          ? vp.height
           : 1;
       const dx = event.deltaX * scale;
       const dy = event.deltaY * scale;
 
       const existing = pendingWheelRef.current;
       if (existing) {
-        existing.x = x;
-        existing.y = y;
+        existing.x = coords.x;
+        existing.y = coords.y;
         existing.deltaX += dx;
         existing.deltaY += dy;
         existing.modifiers = cdpModifiers(event);
       } else {
-        pendingWheelRef.current = { x, y, deltaX: dx, deltaY: dy, modifiers: cdpModifiers(event) };
+        pendingWheelRef.current = { x: coords.x, y: coords.y, deltaX: dx, deltaY: dy, modifiers: cdpModifiers(event) };
       }
       if (!wheelRafRef.current) {
         wheelRafRef.current = requestAnimationFrame(flushWheel);
@@ -526,7 +591,6 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     };
   }, [link]);
 
-  // Cancel any pending pointer move rAF on unmount.
   useEffect(() => {
     return () => {
       if (moveRafRef.current) {
@@ -540,15 +604,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
   const toLogicalCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const { width, height } = stageSizeRef.current;
-    const x = Math.round(((clientX - rect.left) / rect.width) * width);
-    const y = Math.round(((clientY - rect.top) / rect.height) * height);
-    return {
-      x: Math.max(0, Math.min(width, x)),
-      y: Math.max(0, Math.min(height, y)),
-    };
+    return mapClientToLogical(clientX, clientY, canvas.getBoundingClientRect(), getLogicalViewport());
   };
 
   const flushPendingMove = () => {
@@ -590,6 +646,28 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     setLocalError(null);
     link.send({ type: "navigate", url: value });
     imeRef.current?.focus({ preventScroll: true });
+  };
+
+  const handleViewportChange = (value: string) => {
+    if (value === "auto") {
+      link.send({ type: "viewport-mode", mode: "auto" });
+      return;
+    }
+    const preset = VIEWPORT_PRESETS[value as ViewportPresetId];
+    if (preset) {
+      link.send({
+        type: "viewport-mode",
+        mode: "fixed",
+        width: preset.width,
+        height: preset.height,
+        mobile: preset.mobile,
+        dpr: preset.dpr,
+      });
+    }
+  };
+
+  const handleToggleColorScheme = () => {
+    link.send({ type: "color-scheme", colorScheme: NEXT_COLOR_SCHEME[status.colorScheme] });
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -685,9 +763,7 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
 
     const primary = event.metaKey || event.ctrlKey;
     const lower = event.key.toLowerCase();
-    // Let native paste fire onPaste -> Input.insertText.
     if (primary && !event.altKey && lower === "v") return;
-    // Bridge copy & cut back to the host OS clipboard.
     if (primary && !event.altKey && !event.shiftKey && (lower === "c" || lower === "x")) {
       event.preventDefault();
       link.send({ type: "clipboard", action: lower === "c" ? "copy" : "cut" });
@@ -695,8 +771,6 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     }
 
     const commands = editCommandsForKey(event);
-    // Never forward bare Meta presses or OS-level Meta chords (e.g. macOS Cmd+Shift+4 screenshot, Cmd+Q/W/H)
-    // unless mapped to an explicit editing command above.
     if (!commands && (event.key === "Meta" || event.key === "OS" || event.metaKey)) return;
 
     const printable = event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
@@ -744,6 +818,14 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
 
   const isAlive = status.state === "ready" || status.state === "navigating";
   const errorText = end ? end.message ?? end.reason : localError ?? status.error;
+  const viewportKey = resolveViewportSelectionKey(status.viewportMode, status.viewport);
+  const showDialogBanner = Boolean(status.lastDialog && status.lastDialog !== dismissedDialog);
+
+  const colorSchemeLabel = status.colorScheme === "dark"
+    ? i18n.formatMessage(messages["card.colorSchemeDark"])
+    : status.colorScheme === "light"
+      ? i18n.formatMessage(messages["card.colorSchemeLight"])
+      : i18n.formatMessage(messages["card.colorSchemeAuto"]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-card text-foreground">
@@ -768,7 +850,14 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
           size="icon-xs"
           disabled={!isAlive}
           label={i18n.formatMessage(status.state === "navigating" ? messages["card.stop"] : messages["card.reload"])}
-          onClick={() => link.send({ type: "nav", action: status.state === "navigating" ? "stop" : "reload" })}
+          tooltip={status.state === "navigating"
+            ? i18n.formatMessage(messages["card.stop"])
+            : `${i18n.formatMessage(messages["card.reload"])} (Shift: ${i18n.formatMessage(messages["card.hardReload"])})`}
+          onClick={event => link.send({
+            type: "nav",
+            action: status.state === "navigating" ? "stop" : "reload",
+            ...(event.shiftKey ? { ignoreCache: true } : {}),
+          })}
         >
           {status.state === "navigating" ? <Square /> : <RotateCw />}
         </IconButton>
@@ -784,23 +873,72 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
             onChange={e => setUrlDraft(e.target.value)}
           />
         </form>
+
+        <Select value={viewportKey} onValueChange={handleViewportChange}>
+          <SelectTrigger
+            size="sm"
+            aria-label={i18n.formatMessage(messages["card.viewportLabel"])}
+            className="h-7 w-auto shrink-0 gap-1 bg-background px-2 py-0 text-xs data-[size=sm]:h-7"
+          >
+            {viewportKey === "mobile" ? (
+              <Smartphone className="size-3.5 shrink-0" />
+            ) : viewportKey === "tablet" ? (
+              <Tablet className="size-3.5 shrink-0" />
+            ) : (
+              <Monitor className="size-3.5 shrink-0" />
+            )}
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent align="end">
+            <SelectItem value="auto">{i18n.formatMessage(messages["card.viewportAuto"])}</SelectItem>
+            <SelectItem value="mobile">{i18n.formatMessage(messages["card.viewportMobile"])}</SelectItem>
+            <SelectItem value="tablet">{i18n.formatMessage(messages["card.viewportTablet"])}</SelectItem>
+            <SelectItem value="desktop">{i18n.formatMessage(messages["card.viewportDesktop"])}</SelectItem>
+            {viewportKey === "custom" && (
+              <SelectItem value="custom">
+                {i18n.formatMessage(messages["card.viewportCustom"], {
+                  width: status.viewport.width,
+                  height: status.viewport.height,
+                })}
+              </SelectItem>
+            )}
+          </SelectContent>
+        </Select>
+
+        <IconButton
+          size="icon-xs"
+          label={colorSchemeLabel}
+          tooltip={colorSchemeLabel}
+          onClick={handleToggleColorScheme}
+        >
+          {status.colorScheme === "dark" ? <Moon /> : status.colorScheme === "light" ? <Sun /> : <Monitor />}
+        </IconButton>
       </div>
 
       <div
         ref={stageRef}
-        className="nodrag nopan relative min-h-0 flex-1 overflow-hidden bg-white outline-none select-none"
+        className={cn(
+          "nodrag nopan relative min-h-0 flex-1 overflow-hidden outline-none select-none",
+          status.viewportMode === "fixed" ? "bg-muted/60" : "bg-white",
+        )}
         tabIndex={0}
         onKeyDown={handleKeyDown}
         onKeyUp={handleKeyUp}
       >
+        {status.state === "navigating" && (
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 overflow-hidden bg-primary/15">
+            <div className="h-full w-1/2 animate-pulse bg-primary" />
+          </div>
+        )}
+
         <input
           ref={imeRef}
           className="pointer-events-none absolute opacity-0"
           style={{
-            left: ime.active ? ime.x : 0,
-            top: ime.active ? ime.y : 0,
-            width: Math.max(1, ime.active ? Math.min(ime.width, 240) : 1),
-            height: Math.max(1, ime.active ? ime.height : 1),
+            left: ime.active ? Math.round(canvasFit.offsetX + ime.x * canvasFit.scale) : 0,
+            top: ime.active ? Math.round(canvasFit.offsetY + ime.y * canvasFit.scale) : 0,
+            width: Math.max(1, ime.active ? Math.round(Math.min(ime.width, 240) * canvasFit.scale) : 1),
+            height: Math.max(1, ime.active ? Math.round(ime.height * canvasFit.scale) : 1),
           }}
           aria-hidden="true"
           tabIndex={-1}
@@ -817,8 +955,17 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         />
         <canvas
           ref={canvasRef}
-          className="absolute inset-0 block size-full bg-white"
-          style={{ cursor: isAlive ? cursor : "default" }}
+          className={cn(
+            "absolute block bg-white",
+            status.viewportMode === "fixed" && "rounded-xs shadow-sm ring-1 ring-border",
+          )}
+          style={{
+            left: status.viewportMode === "fixed" ? canvasFit.offsetX : 0,
+            top: status.viewportMode === "fixed" ? canvasFit.offsetY : 0,
+            width: status.viewportMode === "fixed" ? canvasFit.displayWidth : "100%",
+            height: status.viewportMode === "fixed" ? canvasFit.displayHeight : "100%",
+            cursor: isAlive ? cursor : "default",
+          }}
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
@@ -827,8 +974,14 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
           onContextMenu={e => e.preventDefault()}
         />
 
+        {status.viewportMode === "fixed" && isAlive && (
+          <div className="pointer-events-none absolute right-2 bottom-2 z-10 rounded bg-background/85 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums ring-1 ring-border backdrop-blur-xs">
+            {status.viewport.width}×{status.viewport.height} · {Math.round(canvasFit.scale * 100)}%
+          </div>
+        )}
+
         {(status.state === "inactive" || status.state === "starting" || status.state === "error") && (
-          <div className="absolute inset-0 flex items-center justify-center bg-card-shell p-5">
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-card-shell p-5">
             <EmptyState
               icon={<Globe />}
               label={
@@ -873,6 +1026,21 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
         )}
       </div>
 
+      {showDialogBanner && status.lastDialog && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t bg-muted/50 px-3 py-1.5 text-xs">
+          <span className="min-w-0 truncate font-mono">
+            {i18n.formatMessage(messages["card.dialogNotice"], { dialog: status.lastDialog })}
+          </span>
+          <IconButton
+            size="icon-xs"
+            label={i18n.formatMessage(messages["card.dismiss"])}
+            onClick={() => setDismissedDialog(status.lastDialog)}
+          >
+            <X />
+          </IconButton>
+        </div>
+      )}
+
       {errorText && (
         <Alert variant="destructive" className="shrink-0 rounded-none border-0 border-t px-3 py-2 text-xs">
           <AlertDescription className="text-xs break-words">{errorText}</AlertDescription>
@@ -882,51 +1050,323 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
   );
 }
 
+type ConsoleFilter = "all" | "errors" | "warnings";
+
 export function BrowserConsolePanel({ data }: { data: BrowserResourceState }) {
   const object = useRendererObject();
   const calls = useRendererCalls();
   const i18n = useI18n();
-  const { consoleEntries } = useBrowserLink(object, data);
+  const { consoleEntries, status } = useBrowserLink(object, data);
+
+  const [levelFilter, setLevelFilter] = useState<ConsoleFilter>("all");
+  const [query, setQuery] = useState("");
+  const [expr, setExpr] = useState("");
+  const [running, setRunning] = useState(false);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return consoleEntries.filter(entry => {
+      if (levelFilter === "errors" && entry.level !== "error" && entry.level !== "pageerror") return false;
+      if (levelFilter === "warnings" && entry.level !== "warning" && entry.level !== "error" && entry.level !== "pageerror") return false;
+      if (q) {
+        const hay = `${entry.level} ${entry.text} ${entry.location ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [consoleEntries, levelFilter, query]);
+
+  const handleEval = async (event: FormEvent) => {
+    event.preventDefault();
+    const code = expr.trim();
+    if (!code || running) return;
+    setRunning(true);
+    setExpr("");
+    try {
+      await calls.invoke(EvalConsole, { expression: code }, { object: object.ref });
+    } catch {
+      /* Error is pushed into consoleEntries. */
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const isAlive = status.state === "ready" || status.state === "navigating";
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-card text-foreground">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5">
-        <span className="type-label tabular-nums">
-          {i18n.formatMessage(messages["panel.console"])} ({consoleEntries.length})
-        </span>
-        <IconButton
-          size="icon-xs"
-          label={i18n.formatMessage(messages["panel.clear"])}
-          disabled={consoleEntries.length === 0}
-          onClick={() => { void calls.invoke(ClearBrowserLogs, { kind: "console" }, { object: object.ref }); }}
-        >
-          <Trash2 />
-        </IconButton>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5">
+        <div className="flex items-center gap-1">
+          {(["all", "errors", "warnings"] as const).map(kind => (
+            <Button
+              key={kind}
+              type="button"
+              size="xs"
+              variant={levelFilter === kind ? "selected" : "ghost"}
+              onClick={() => setLevelFilter(kind)}
+            >
+              {i18n.formatMessage(
+                kind === "all"
+                  ? messages["panel.filterAll"]
+                  : kind === "errors"
+                    ? messages["panel.filterErrors"]
+                    : messages["panel.filterWarnings"],
+              )}
+              {kind === "errors" && status.errorCount > 0 && (
+                <span className="ml-1 tabular-nums text-destructive">({status.errorCount})</span>
+              )}
+            </Button>
+          ))}
+        </div>
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
+          <Input
+            className="h-6 max-w-40 bg-background px-2 font-mono text-xs md:text-xs"
+            value={query}
+            placeholder={i18n.formatMessage(messages["panel.searchPlaceholder"])}
+            onChange={e => setQuery(e.target.value)}
+          />
+          <IconButton
+            size="icon-xs"
+            label={i18n.formatMessage(messages["panel.clear"])}
+            disabled={consoleEntries.length === 0}
+            onClick={() => { void calls.invoke(ClearBrowserLogs, { kind: "console" }, { object: object.ref }); }}
+          >
+            <Trash2 />
+          </IconButton>
+        </div>
       </div>
+
       {consoleEntries.length === 0 ? (
         <EmptyState className="flex-1 p-4" icon={<Terminal />} label={i18n.formatMessage(messages["panel.emptyConsole"])} />
+      ) : filtered.length === 0 ? (
+        <EmptyState className="flex-1 p-4" icon={<Terminal />} label={i18n.formatMessage(messages["panel.noMatches"])} />
       ) : (
         <ScrollArea className="min-h-0 flex-1">
           <div className="divide-y font-mono text-xs">
-            {consoleEntries.map(entry => {
+            {filtered.map(entry => {
               const isErr = entry.level === "error" || entry.level === "pageerror";
               const isWarn = entry.level === "warning";
+              const time = new Date(entry.timestamp).toISOString().slice(11, 19);
               return (
                 <div
                   key={entry.id}
                   className={cn(
-                    "flex items-baseline gap-2 px-3 py-1.5 break-words",
+                    "group flex items-start gap-2 px-3 py-1.5 break-words",
                     isErr && "bg-destructive-surface text-destructive",
                     isWarn && "text-warning",
                   )}
                 >
+                  <span className="type-caption shrink-0 tabular-nums">{time}</span>
                   <Badge
                     variant={isErr ? "destructive" : isWarn ? "warning" : "secondary"}
-                    className="shrink-0 px-1.5 py-0 text-[10px] uppercase"
+                    className="mt-0.5 shrink-0 px-1.5 py-0 text-[10px] uppercase"
                   >
                     {entry.level}
                   </Badge>
-                  <span className="min-w-0 flex-1">{entry.text}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="whitespace-pre-wrap break-words">{entry.text}</div>
+                    {entry.location && (
+                      <div className="type-caption mt-0.5 truncate">{entry.location}</div>
+                    )}
+                  </div>
+                  <IconButton
+                    size="icon-xs"
+                    className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+                    label={i18n.formatMessage(messages["panel.copy"])}
+                    onClick={() => { void navigator.clipboard?.writeText(entry.text).catch(() => {}); }}
+                  >
+                    <Copy />
+                  </IconButton>
+                </div>
+              );
+            })}
+          </div>
+        </ScrollArea>
+      )}
+
+      <form className="flex shrink-0 items-center gap-1.5 border-t bg-card-shell px-2.5 py-1.5" onSubmit={handleEval}>
+        <span className="font-mono text-xs text-muted-foreground">&gt;</span>
+        <Input
+          className="h-7 bg-background px-2 font-mono text-xs md:text-xs"
+          value={expr}
+          spellCheck={false}
+          disabled={!isAlive || running}
+          placeholder={i18n.formatMessage(messages["panel.evalPlaceholder"])}
+          onChange={e => setExpr(e.target.value)}
+        />
+      </form>
+    </div>
+  );
+}
+
+type NetworkFilter = "all" | "fetch" | "errors";
+
+export function BrowserNetworkPanel({ data }: { data: BrowserResourceState }) {
+  const object = useRendererObject();
+  const calls = useRendererCalls();
+  const i18n = useI18n();
+  const { networkEntries, status } = useBrowserLink(object, data);
+
+  const [kindFilter, setKindFilter] = useState<NetworkFilter>("all");
+  const [query, setQuery] = useState("");
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [detail, setDetail] = useState<NetworkDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return networkEntries.filter(entry => {
+      if (kindFilter === "fetch" && entry.resourceType !== "fetch" && entry.resourceType !== "xhr") return false;
+      if (kindFilter === "errors" && (entry.error === null || entry.error === "net::ERR_ABORTED") && (entry.status === null || entry.status < 400)) return false;
+      if (q) {
+        const hay = `${entry.method} ${entry.status ?? ""} ${entry.resourceType} ${entry.url} ${entry.error ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [networkEntries, kindFilter, query]);
+
+  const toggleSelect = async (id: number) => {
+    if (selectedId === id) {
+      setSelectedId(null);
+      setDetail(null);
+      return;
+    }
+    setSelectedId(id);
+    setDetail(null);
+    setLoadingDetail(true);
+    try {
+      const fetched = await calls.invoke(GetNetworkDetail, { id }, { object: object.ref });
+      setDetail(fetched);
+    } catch {
+      setDetail(null);
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-card text-foreground">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5">
+        <div className="flex items-center gap-1">
+          {(["all", "fetch", "errors"] as const).map(kind => (
+            <Button
+              key={kind}
+              type="button"
+              size="xs"
+              variant={kindFilter === kind ? "selected" : "ghost"}
+              onClick={() => setKindFilter(kind)}
+            >
+              {i18n.formatMessage(
+                kind === "all"
+                  ? messages["panel.filterAll"]
+                  : kind === "fetch"
+                    ? messages["panel.filterFetch"]
+                    : messages["panel.filterErrors"],
+              )}
+              {kind === "errors" && status.networkErrorCount > 0 && (
+                <span className="ml-1 tabular-nums text-destructive">({status.networkErrorCount})</span>
+              )}
+            </Button>
+          ))}
+        </div>
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
+          <Input
+            className="h-6 max-w-40 bg-background px-2 font-mono text-xs md:text-xs"
+            value={query}
+            placeholder={i18n.formatMessage(messages["panel.searchPlaceholder"])}
+            onChange={e => setQuery(e.target.value)}
+          />
+          <IconButton
+            size="icon-xs"
+            label={i18n.formatMessage(messages["panel.clear"])}
+            disabled={networkEntries.length === 0}
+            onClick={() => {
+              setSelectedId(null);
+              setDetail(null);
+              void calls.invoke(ClearBrowserLogs, { kind: "network" }, { object: object.ref });
+            }}
+          >
+            <Trash2 />
+          </IconButton>
+        </div>
+      </div>
+
+      {networkEntries.length === 0 ? (
+        <EmptyState className="flex-1 p-4" icon={<Network />} label={i18n.formatMessage(messages["panel.emptyNetwork"])} />
+      ) : filtered.length === 0 ? (
+        <EmptyState className="flex-1 p-4" icon={<Network />} label={i18n.formatMessage(messages["panel.noMatches"])} />
+      ) : (
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="divide-y font-mono text-xs">
+            {filtered.map(entry => {
+              const aborted = entry.error === "net::ERR_ABORTED";
+              const failed = (!aborted && entry.error !== null) || (entry.status !== null && entry.status >= 400);
+              const badge = aborted ? "ABORT" : entry.error ? "ERR" : entry.status !== null ? String(entry.status) : "…";
+              const expanded = selectedId === entry.id;
+              return (
+                <div key={entry.id}>
+                  <button
+                    type="button"
+                    className={cn(
+                      "flex w-full items-baseline gap-2 px-3 py-1.5 text-left transition-colors hover:bg-accent/50",
+                      failed && "bg-destructive-surface text-destructive",
+                    )}
+                    onClick={() => { void toggleSelect(entry.id); }}
+                  >
+                    {expanded ? <ChevronDown className="mt-0.5 size-3 shrink-0 self-center" /> : <ChevronRight className="mt-0.5 size-3 shrink-0 self-center" />}
+                    <span className="type-caption shrink-0 tabular-nums">#{entry.id}</span>
+                    <Badge
+                      variant={failed ? "destructive" : "secondary"}
+                      className="shrink-0 px-1.5 py-0 text-[10px] tabular-nums"
+                    >
+                      {entry.method} {badge}
+                    </Badge>
+                    <span className="min-w-0 flex-1 break-all">
+                      {entry.url}
+                      {entry.error && <span className="ml-1.5 opacity-80">({entry.error})</span>}
+                    </span>
+                    <span className="type-caption shrink-0">{entry.resourceType}</span>
+                    {entry.durationMs !== null && (
+                      <span className="type-caption shrink-0 tabular-nums">{entry.durationMs}ms</span>
+                    )}
+                  </button>
+
+                  {expanded && (
+                    <div className="space-y-2 border-t bg-card-shell px-3 py-2 text-[11px]">
+                      {loadingDetail ? (
+                        <div className="type-caption flex items-center gap-1.5">
+                          <Spinner />
+                          <span>{i18n.formatMessage(messages["panel.loadingDetail"])}</span>
+                        </div>
+                      ) : detail ? (
+                        <>
+                          {Object.keys(detail.requestHeaders).length > 0 && (
+                            <DetailBlock
+                              title={i18n.formatMessage(messages["panel.requestHeaders"])}
+                              content={Object.entries(detail.requestHeaders).map(([k, v]) => `${k}: ${v}`).join("\n")}
+                            />
+                          )}
+                          {detail.requestBody && (
+                            <DetailBlock
+                              title={i18n.formatMessage(messages["panel.requestBody"])}
+                              content={detail.requestBody}
+                            />
+                          )}
+                          {Object.keys(detail.responseHeaders).length > 0 && (
+                            <DetailBlock
+                              title={i18n.formatMessage(messages["panel.responseHeaders"])}
+                              content={Object.entries(detail.responseHeaders).map(([k, v]) => `${k}: ${v}`).join("\n")}
+                            />
+                          )}
+                          <DetailBlock
+                            title={i18n.formatMessage(messages["panel.responseBody"])}
+                            content={detail.responseBody || i18n.formatMessage(messages["panel.noBody"])}
+                          />
+                        </>
+                      ) : null}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -937,59 +1377,13 @@ export function BrowserConsolePanel({ data }: { data: BrowserResourceState }) {
   );
 }
 
-export function BrowserNetworkPanel({ data }: { data: BrowserResourceState }) {
-  const object = useRendererObject();
-  const calls = useRendererCalls();
-  const i18n = useI18n();
-  const { networkEntries } = useBrowserLink(object, data);
-
+function DetailBlock({ title, content }: { title: string; content: string }) {
   return (
-    <div className="flex h-full min-h-0 flex-col bg-card text-foreground">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5">
-        <span className="type-label tabular-nums">
-          {i18n.formatMessage(messages["panel.network"])} ({networkEntries.length})
-        </span>
-        <IconButton
-          size="icon-xs"
-          label={i18n.formatMessage(messages["panel.clear"])}
-          disabled={networkEntries.length === 0}
-          onClick={() => { void calls.invoke(ClearBrowserLogs, { kind: "network" }, { object: object.ref }); }}
-        >
-          <Trash2 />
-        </IconButton>
-      </div>
-      {networkEntries.length === 0 ? (
-        <EmptyState className="flex-1 p-4" icon={<Network />} label={i18n.formatMessage(messages["panel.emptyNetwork"])} />
-      ) : (
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="divide-y font-mono text-xs">
-            {networkEntries.map(entry => {
-              const failed = entry.error !== null || (entry.status !== null && entry.status >= 400);
-              const badge = entry.error ? "ERR" : entry.status !== null ? String(entry.status) : "…";
-              return (
-                <div
-                  key={entry.id}
-                  className={cn(
-                    "flex items-baseline gap-2 px-3 py-1.5 break-words",
-                    failed && "bg-destructive-surface text-destructive",
-                  )}
-                >
-                  <Badge
-                    variant={failed ? "destructive" : "secondary"}
-                    className="shrink-0 px-1.5 py-0 text-[10px] tabular-nums"
-                  >
-                    {entry.method} {badge}
-                  </Badge>
-                  <span className="min-w-0 flex-1">{entry.url}</span>
-                  {entry.durationMs !== null && (
-                    <span className="type-caption shrink-0 font-mono tabular-nums">{entry.durationMs}ms</span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </ScrollArea>
-      )}
+    <div className="space-y-1">
+      <div className="type-caption font-sans font-medium">{title}</div>
+      <pre className="m-0 max-h-48 overflow-auto rounded border bg-background p-2 whitespace-pre-wrap break-all text-[11px]">
+        {content}
+      </pre>
     </div>
   );
 }

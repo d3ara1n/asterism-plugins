@@ -34,6 +34,16 @@ export interface BrowserVideoChunk {
 export type FrameListener = (frame: BrowserFrame) => void;
 export type VideoListener = (chunk: BrowserVideoChunk) => void;
 
+export interface ViewerRegistration {
+  readonly width: number;
+  readonly height: number;
+  readonly dpr: number;
+  readonly active: boolean;
+  readonly codecs: readonly string[];
+  readonly liveSurface: boolean;
+  readonly updatedAt: number;
+}
+
 const DEFAULT_IME: ImeAnchor = { active: false, x: 0, y: 0, width: 0, height: 0 };
 const MAX_LOCAL_GOP = 90;
 
@@ -51,6 +61,8 @@ class BrowserLink {
   private readonly listeners = new Set<() => void>();
   private readonly frameListeners = new Set<FrameListener>();
   private readonly videoListeners = new Set<VideoListener>();
+  private readonly viewers = new Map<symbol, ViewerRegistration>();
+  private lastEmittedViewerKey = "";
   private users = 0;
   private readonly channel: RendererChannel<BrowserUp, BrowserDown>;
 
@@ -158,6 +170,51 @@ class BrowserLink {
     } catch {
       /* Channel ended. */
     }
+  }
+
+  /**
+   * Arbitrate multiple mounted BrowserCard instances (e.g. canvas card + Detail Island)
+   * sharing one BrowserLink so the largest active surface always owns the viewport/stream
+   * and unmounting a smaller card never overwrites or pauses an open Detail Island.
+   */
+  updateViewer(id: symbol, next: Omit<ViewerRegistration, "updatedAt">): void {
+    if (!next.active) {
+      this.viewers.delete(id);
+    } else {
+      this.viewers.set(id, { ...next, updatedAt: Date.now() });
+    }
+    this.emitBestViewer();
+  }
+
+  private emitBestViewer(): void {
+    let best: ViewerRegistration | null = null;
+    for (const entry of this.viewers.values()) {
+      if (!entry.active || entry.width <= 0 || entry.height <= 0) continue;
+      if (!best) {
+        best = entry;
+        continue;
+      }
+      const area = entry.width * entry.height;
+      const bestArea = best.width * best.height;
+      if (area > bestArea || (area === bestArea && entry.updatedAt > best.updatedAt)) {
+        best = entry;
+      }
+    }
+    const payload: BrowserUp = best
+      ? {
+          type: "viewer",
+          width: best.width,
+          height: best.height,
+          dpr: best.dpr,
+          active: true,
+          codecs: best.codecs,
+          liveSurface: best.liveSurface,
+        }
+      : { type: "viewer", width: 0, height: 0, dpr: 1, active: false, liveSurface: false };
+    const key = `${payload.active}:${payload.width}x${payload.height}@${payload.dpr}:${payload.liveSurface}:${(payload.codecs ?? []).join(",")}`;
+    if (key === this.lastEmittedViewerKey) return;
+    this.lastEmittedViewerKey = key;
+    this.send(payload);
   }
 
   attachFrame(listener: FrameListener): () => void {
