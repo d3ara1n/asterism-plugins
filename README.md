@@ -11,3 +11,4 @@ This workspace contains official companion plugins for Asterism. Clone this repo
 ## Plugins
 
 - [Apply Patch](plugins/apply-patch/README.md): freeform Directory writes and diff receipts.
+- [Browser](plugins/browser/README.md): shared persistent Chromium page resource with live streaming and automation tools.

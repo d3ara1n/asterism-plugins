@@ -1,0 +1,54 @@
+{
+  "name": "@asterism-plugins/browser",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Shared interactive Chromium page resource for Asterism agents and users.",
+  "files": ["dist", "README.md", "locales"],
+  "dependencies": {
+    "lucide-react": "1.64.0",
+    "playwright-core": "^1.65.2"
+  },
+  "peerDependencies": {
+    "@asterism-app/builtin-api": "^3.0.0",
+    "@asterism-app/sdk": "^6.0.0",
+    "react": "^19.3.0",
+    "react-intl": "^12.1.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0"
+  },
+  "scripts": {
+    "build": "asterism-plugin-build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/*.test.ts",
+    "prepack": "npm run build"
+  },
+  "asterism": {
+    "id": "asterism.browser",
+    "displayName": {
+      "owner": "asterism.browser",
+      "id": "plugin.displayName",
+      "defaultMessage": "Browser",
+      "kind": "message",
+      "sourceLocale": "en"
+    },
+    "description": {
+      "owner": "asterism.browser",
+      "id": "plugin.description",
+      "defaultMessage": "Shared interactive Chromium page resource with live streaming, ARIA snapshots, and automation tools.",
+      "kind": "message",
+      "sourceLocale": "en"
+    },
+    "build": {
+      "runtime": "src/runtime.ts",
+      "renderer": "src/renderer.tsx"
+    },
+    "i18n": {
+      "catalogs": {
+        "zh-Hans": "locales/zh-Hans.json"
+      }
+    }
+  },
+  "license": "MIT"
+}
