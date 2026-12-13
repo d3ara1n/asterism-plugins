@@ -274,8 +274,8 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     [status.viewportMode, stageSize, status.viewport],
   );
 
-  // Track stage container's unscaled layout dimensions (immune to React Flow canvas zoom)
-  // and advertise hardware-accelerated WebCodecs decoder support.
+  // Track stage container's unscaled layout dimensions (immune to React Flow canvas zoom),
+  // gate active streaming on document + viewport visibility, and advertise hardware-accelerated WebCodecs support.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -286,32 +286,54 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
     let lastW = 0;
     let lastH = 0;
     let lastDpr = 0;
+    let lastActive = false;
+    let docVisible = typeof document === "undefined" || document.visibilityState === "visible";
+    let inView = true;
     let codecs: readonly string[] = [];
     let codecsKey = "";
 
     const pushSize = (immediate: boolean) => {
       if (disposed) return;
-      const w = Math.max(200, Math.round(stage.clientWidth));
-      const h = Math.max(160, Math.round(stage.clientHeight));
-      if (stage.clientWidth <= 0 || stage.clientHeight <= 0) return;
+      const rawW = stage.clientWidth;
+      const rawH = stage.clientHeight;
+      if (rawW <= 0 || rawH <= 0) {
+        if (lastActive || !sentOnce) {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          lastActive = false;
+          sentOnce = true;
+          link.updateViewer(viewerId, { width: 0, height: 0, dpr: 1, active: false, codecs: [], liveSurface: hasLiveSurface });
+        }
+        return;
+      }
+      const w = Math.max(200, Math.round(rawW));
+      const h = Math.max(160, Math.round(rawH));
       const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
       stageSizeRef.current = { width: w, height: h, dpr };
       setStageSize(prev => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
 
+      const nextActive = docVisible && inView;
       const nextCodecsKey = codecs.join(",");
-      if (w === lastW && h === lastH && dpr === lastDpr && nextCodecsKey === codecsKey && sentOnce) return;
+      if (nextActive === lastActive && w === lastW && h === lastH && dpr === lastDpr && nextCodecsKey === codecsKey && sentOnce) return;
       const emit = () => {
         if (disposed) return;
+        const active = docVisible && inView && stage.clientWidth > 0 && stage.clientHeight > 0;
         lastW = w;
         lastH = h;
         lastDpr = dpr;
+        lastActive = active;
         codecsKey = nextCodecsKey;
         sentOnce = true;
-        link.updateViewer(viewerId, { width: w, height: h, dpr, active: true, codecs, liveSurface: hasLiveSurface });
+        link.updateViewer(viewerId, { width: w, height: h, dpr, active, codecs, liveSurface: hasLiveSurface });
       };
 
-      if (timer) clearTimeout(timer);
-      if (immediate || !sentOnce) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (immediate || !sentOnce || nextActive !== lastActive) {
         emit();
       } else {
         timer = setTimeout(emit, 60);
@@ -325,11 +347,32 @@ export function BrowserCard({ data }: { data: BrowserResourceState }) {
       pushSize(true);
     });
 
+    const onVisibilityChange = () => {
+      docVisible = document.visibilityState === "visible";
+      pushSize(true);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    let intersectionObserver: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      intersectionObserver = new IntersectionObserver(entries => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        const nextInView = entry.isIntersecting;
+        if (nextInView === inView) return;
+        inView = nextInView;
+        pushSize(true);
+      });
+      intersectionObserver.observe(stage);
+    }
+
     const observer = new ResizeObserver(() => pushSize(false));
     observer.observe(stage);
     return () => {
       disposed = true;
       if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      intersectionObserver?.disconnect();
       observer.disconnect();
       link.updateViewer(viewerId, { width: 0, height: 0, dpr: 1, active: false, codecs: [], liveSurface: hasLiveSurface });
     };
