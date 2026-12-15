@@ -6,8 +6,8 @@
   "files": ["dist", "README.md", "locales"],
   "dependencies": { "diff": "9.0.0", "lucide-react": "1.64.0" },
   "peerDependencies": {
-    "@asterism-app/builtin-api": "^3.0.3",
-    "@asterism-app/sdk": "^9.0.0",
+    "@asterism-app/builtin-api": "^3.1.0",
+    "@asterism-app/sdk": "^10.0.0",
     "react": "^19.3.0",
     "react-intl": "^12.1.4",
     "zod": "^4.6.7"
