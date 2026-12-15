@@ -3,19 +3,17 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import {
-  Agent, AgentTurnEnded, CancelAgent, CreateAgent, SubmitAgentInput, decodeExecution, type AgentTurnEndReason,
+  Agent, AgentTurnEnded, CancelAgent, ConversationEntry, SubmitAgentInput, decodeExecution, type AgentTurnEndReason,
 } from "@asterism-app/builtin-api/contracts";
-import { agentCreations } from "@asterism-app/builtin-api/runtime";
-import { definePlugin, implementCall, implementEntry, PluginApiError, type ResourceRef } from "@asterism-app/sdk/runtime";
 import {
-  CompareJobs, HarborSettings, HarborTrialEntry, InspectEnvironment, ListJobs, ns, ReadJob, StartJob, StopJob, UploadJob,
+  definePlugin, implementCall, implementHeadlessCommand, PluginApiError, type ResourceRef,
+} from "@asterism-app/sdk/runtime";
+import {
+  CompareJobs, HarborSettings, HarborTrialCommand, InspectEnvironment, ListJobs, ns, ReadJob, StartJob, StopJob, UploadJob,
 } from "./contracts.ts";
 import { buildAtifTrajectory } from "./atif.ts";
 import { compareHarborJobs, listHarborJobs, readHarborJob } from "./jobs.ts";
 import { detectHarborCli, HarborCliRunner } from "./runner.ts";
-
-const directoryCreationId = "asterism.builtin/directory.create";
-const terminalCreationId = "asterism.builtin/terminal.create";
 
 function writeJsonAtomic(filePath: string, value: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -54,84 +52,30 @@ export default definePlugin({
     const pluginPackageDir = dirname(pythonRootDir);
 
     return {
-      entries: [
-        implementEntry(HarborTrialEntry, async (input, context) => {
+      headlessCommands: [
+        implementHeadlessCommand(HarborTrialCommand, async (input, context) => {
           const startedAt = Date.now();
           const cwd = resolve(input.cwd);
           const extraCreations = [...new Set(input.creations.map(id => id.trim()).filter(Boolean))];
-          let agentRef!: ResourceRef;
-          const initialResourceIds = new Set<string>();
 
-          const sessionId = await plugin.sessions.create(`harbor:${randomBytes(12).toString("base64url")}`, async preparation => {
-            const preparedAgent = await preparation.prepare(CreateAgent, {
-              selection: { agent: input.agent, model: input.model, thinking: input.thinking },
-            });
-            const preparedDirectory = await agentCreations.prepare(plugin, directoryCreationId, preparation, {
-              path: cwd,
-              mode: "existing",
-            });
-            const preparedExtras = await Promise.all(extraCreations.map(id =>
-              agentCreations.prepare(plugin, id, preparation, id === terminalCreationId ? { cwd } : {})));
-            return {
-              title: `Harbor · ${input.instruction.trim().slice(0, 64) || "Trial"}`,
-              initialize(workspace) {
-                agentRef = workspace.create(preparedAgent);
-                initialResourceIds.add(agentRef.id);
-                const dir = workspace.create(preparedDirectory);
-                initialResourceIds.add(dir.id);
-                workspace.link(agentRef.id, dir.id);
-                for (const extra of preparedExtras) {
-                  const created = workspace.create(extra);
-                  initialResourceIds.add(created.id);
-                  workspace.link(agentRef.id, created.id);
-                }
-                workspace.setInitialLayout({
-                  islands: [{ objectId: agentRef.id }],
-                  focusedObjectId: agentRef.id,
-                  canvasVisible: false,
-                });
-              },
-            };
+          // Reuse builtin ConversationEntry for session topology assembly without duplicating resource wiring.
+          const { sessionId, agentId } = await plugin.ipc.entries.invoke(ConversationEntry, {
+            selection: { agent: input.agent, model: input.model, thinking: input.thinking },
+            resources: {
+              directories: [cwd],
+              ...(extraCreations.length ? { creations: extraCreations } : {}),
+            },
           }, { signal: context.signal });
 
-          context.open(sessionId);
+          const agentRef: ResourceRef = { sessionId, id: agentId, kind: Agent.kind };
           const session = plugin.session(sessionId);
-
-          if (!context.wait) {
-            await session.invoke(SubmitAgentInput, agentRef, {
-              submissionId: randomBytes(12).toString("base64url").slice(0, 16),
-              parts: [{ kind: "text", text: input.instruction }],
-              mode: "follow",
-              sender: { kind: "user" },
-            });
-            return {
-              sessionId,
-              agentId: agentRef.id,
-              reason: "started" as const,
-              text: null,
-              trajectoryPath: null,
-              steps: 0,
-              resourcesCreated: [],
-              usage: {
-                requests: 0,
-                toolCalls: 0,
-                inputTokens: null,
-                outputTokens: null,
-                totalTokens: null,
-                reasoningTokens: null,
-                cacheReadTokens: null,
-                cacheWriteTokens: null,
-                durationMs: Math.max(0, Date.now() - startedAt),
-                models: [],
-              },
-            };
-          }
+          const initialResourceIds = new Set(session.snapshot().resources.all().map(item => item.ref.id));
 
           let resolveEnd!: (value: { reason: AgentTurnEndReason; position: string | null }) => void;
           const end = new Promise<{ reason: AgentTurnEndReason; position: string | null }>(resolve => { resolveEnd = resolve; });
           const subscription = plugin.ipc.events.subscribe(
             AgentTurnEnded,
-            { source: { sessionId, resourceId: agentRef.id }, signal: context.signal },
+            { source: { sessionId, resourceId: agentId }, signal: context.signal },
             ({ data }) => {
               if (data.settled) resolveEnd({ reason: data.reason, position: data.position.nodeId });
             },
@@ -171,11 +115,11 @@ export default definePlugin({
           const resourcesCreated = snapshot.resources.all()
             .filter(item => !initialResourceIds.has(item.ref.id))
             .map(item => item.ref.kind);
-          const text = extractFinalText(records, agentRef.id, endNodeId);
+          const text = extractFinalText(records, agentId, endNodeId);
 
           const { trajectory, usage } = buildAtifTrajectory({
             sessionId,
-            agentId: agentRef.id,
+            agentId,
             instruction: input.instruction,
             agentName: input.agentName,
             agentVersion: input.agentVersion,
@@ -194,7 +138,7 @@ export default definePlugin({
           if (input.metadataPath) {
             writeJsonAtomic(resolve(input.metadataPath), {
               sessionId,
-              agentId: agentRef.id,
+              agentId,
               reason,
               steps: trajectory.steps.length,
               resourcesCreated,
@@ -205,7 +149,7 @@ export default definePlugin({
 
           return {
             sessionId,
-            agentId: agentRef.id,
+            agentId,
             reason,
             text,
             trajectoryPath,

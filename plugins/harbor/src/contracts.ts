@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineCall, defineEntry, pluginNamespace, thinkingSchema } from "@asterism-app/sdk/contracts";
+import { defineCall, defineHeadlessCommand, pluginNamespace, thinkingSchema } from "@asterism-app/sdk/contracts";
 
 export const ns = pluginNamespace("asterism.harbor");
 
@@ -56,7 +56,7 @@ export type HarborTrialInputData = z.infer<typeof HarborTrialInput>;
 export const HarborTrialOutput = z.strictObject({
   sessionId: z.string().min(1),
   agentId: z.string().min(1),
-  reason: z.enum(["started", "completed", "failed", "cancelled", "limited"]),
+  reason: z.enum(["completed", "failed", "cancelled", "limited"]),
   text: z.string().nullable(),
   trajectoryPath: z.string().nullable(),
   steps: z.number().int().nonnegative(),
@@ -102,7 +102,8 @@ export const messages = ns.messages("en", {
   runningBanner: { id: "status.running", defaultMessage: "Harbor job running" },
 });
 
-export const HarborTrialEntry = defineEntry(ns.name("trial"), {
+export const HarborTrialCommand = defineHeadlessCommand(ns.name("trial"), {
+  kind: "task",
   title: messages.trialTitle,
   description: "Run one native Harbor evaluation trial in the task working directory and export an ATIF-v1.8 trajectory.",
   input: HarborTrialInput,

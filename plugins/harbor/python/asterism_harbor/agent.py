@@ -224,9 +224,10 @@ class AsterismAgent(BaseInstalledAgent):
             plugin_flags.append(f"--plugin {shlex.quote(f'{_REMOTE_EXTRA_PLUGINS}/{idx}')}")
 
         cmd = (
-            f"node {shlex.quote(f'{_REMOTE_HEADLESS}/dist/main/headless.js')} "
+            f"node {shlex.quote(f'{_REMOTE_HEADLESS}/dist/headless.js')} "
             f"run asterism.harbor/trial "
             f"--data-dir {shlex.quote(_REMOTE_DATA_DIR)} "
+            f"--no-user-skills "
             f"{' '.join(plugin_flags)} "
             f"--input-file {shlex.quote(f'{_REMOTE_DATA_DIR}/input.json')} "
             f"> {shlex.quote(f'{_REMOTE_LOGS_DIR}/headless-stdout.json')} "

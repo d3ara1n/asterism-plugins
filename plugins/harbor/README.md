@@ -4,10 +4,10 @@ Evaluate the unmodified Asterism harness on [Harbor](https://harborframework.com
 
 ## Architecture
 
-- **Evaluate Asterism as shipped**: each trial runs Asterism's native headless runtime (`dist/main/headless.js`) inside the Harbor task sandbox via `BaseInstalledAgent`, using an isolated `--data-dir` inside the container. The Agent starts with a native `Directory` resource rooted at the task working directory and keeps full native capabilities (`resource_create`, `Terminal`, `SubagentPool`, `Note`, `Todo`, child `Agent`s, skills, `update_steps`).
+- **Evaluate Asterism as shipped**: each trial runs Asterism's native headless runtime (`dist/headless.js`) inside the Harbor task sandbox via `BaseInstalledAgent`, using an isolated `--data-dir` and `--no-user-skills` inside the container. The Agent starts with a native `Directory` resource rooted at the task working directory and keeps full native capabilities (`resource_create`, `Terminal`, `SubagentPool`, `Note`, `Todo`, child `Agent`s, skills, `update_steps`).
 - **Standard Asterism model configuration**: `AsterismAgent` does not maintain a separate provider/model resolver or synthesize custom config schemas. Configure your providers and models in Asterism (through the desktop UI or by editing `configuration.json`), and `AsterismAgent` copies that standard `configuration.json` into each task container's `--data-dir`.
-- **Non-interactive host boundary**: headless mode starts `ApplicationService` with `interactive: false`, omitting only `requiresInteraction` tools (`ask_user`) while leaving every other capability intact.
-- **Unified Entry contract**: the plugin registers `asterism.harbor/trial` via `defineEntry` / `implementEntry`, exports `ATIF-v1.8` directly from native Asterism execution records, and is mounted in containers via `--plugin`.
+- **Non-interactive host boundary**: headless mode registers no user interaction provider by default, omitting only `requiresInteraction` tools (`ask_user`) while leaving every other capability intact.
+- **Dedicated Headless Command + Entry reuse**: the plugin registers `asterism.harbor/trial` via `defineHeadlessCommand` / `implementHeadlessCommand`, reuses `ConversationEntry` for session assembly, exports `ATIF-v1.8` directly from native Asterism execution records, and is mounted in containers via `--plugin`.
 - **Standard Harbor workflow**: `python/asterism_harbor/agent.py` implements Harbor's `BaseInstalledAgent` (`SUPPORTS_ATIF = True`) and works with local Docker as well as cloud sandboxes (`modal`, `daytona`, `e2b`).
 
 ## 1. Build prerequisites
@@ -34,8 +34,9 @@ You can verify entry discovery, end-to-end headless execution, and strict Harbor
 
 ```sh
 # 1. Confirm headless discovers asterism.harbor/trial directly via --plugin
-node /path/to/asterism/dist/main/headless.js entries \
+node /path/to/asterism/dist/headless/dist/headless.js commands \
   --data-dir /tmp/asterism-harbor-check \
+  --no-user-skills \
   --plugin /path/to/asterism-plugins/plugins/harbor
 
 # 2. Validate exported ATIF-v1.8 trajectories with Harbor's Pydantic model
