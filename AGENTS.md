@@ -14,6 +14,12 @@ This npm workspace contains official companion plugins for Asterism. The distrib
 - After changing plugin code or its manifest, run `npm run typecheck`, `npm test`, and `npm run build` from this repository's root. Keep generated `dist/` files out of Git.
 - For changes to loading or runtime behavior, verify the expected behavior in the compatible installed host. Report any unverified host behavior separately from build results.
 
+## Documentation and plans
+
+- Write repository documentation, developer diagnostics, and model-facing text in English. Keep user-facing copy bilingual, English first. A plugin README explains current behavior and verification; contracts describe inputs, outputs, and execution boundaries. Check claims against the implementation.
+- Keep deferred work under `plugins/<name>/plans/`. Reserve root `plans/` for workspace-wide work. Use `todo-<YYYY-MM-DD>-<topic>.md` for tasks, `ref-` for research, and `review-` for findings. Use the filing date and preserve it on moves.
+- Record acceptance checks and outstanding limitations. Move completed or superseded records to the owning `plans/archived/`, preserving evidence and linking to any successor. Never commit real sessions, credentials, trial outputs, or local machine configuration.
+
 ## Git Commit
 
 - Use Conventional Commits with a lowercase English type. Summarize completed changes and do not commit on your own; once the user asks to commit, commit directly without asking for a second confirmation of the diff or commit message. Commit permission does not include push, release, or other remote writes.
