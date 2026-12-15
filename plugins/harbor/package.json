@@ -1,0 +1,53 @@
+{
+  "name": "@asterism-plugins/harbor",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Run native Asterism evaluations with Harbor, export ATIF-v1.8 trajectories, compare runs, and prepare leaderboard submissions.",
+  "files": ["dist", "README.md", "locales", "python"],
+  "dependencies": {
+    "lucide-react": "1.64.0"
+  },
+  "peerDependencies": {
+    "@asterism-app/builtin-api": "*",
+    "@asterism-app/sdk": "*",
+    "react": "^19.3.0",
+    "react-intl": "^12.1.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0"
+  },
+  "scripts": {
+    "build": "asterism-plugin-build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/*.test.ts",
+    "prepack": "npm run build"
+  },
+  "asterism": {
+    "id": "asterism.harbor",
+    "displayName": {
+      "owner": "asterism.harbor",
+      "id": "plugin.displayName",
+      "defaultMessage": "Harbor",
+      "kind": "message",
+      "sourceLocale": "en"
+    },
+    "description": {
+      "owner": "asterism.harbor",
+      "id": "plugin.description",
+      "defaultMessage": "Run native Asterism evaluations with Harbor, inspect ATIF trajectories, compare runs, and upload leaderboard jobs.",
+      "kind": "message",
+      "sourceLocale": "en"
+    },
+    "build": {
+      "runtime": "src/runtime.ts",
+      "renderer": "src/renderer.tsx"
+    },
+    "i18n": {
+      "catalogs": {
+        "zh-Hans": "locales/zh-Hans.json"
+      }
+    }
+  },
+  "license": "MIT"
+}
