@@ -11,4 +11,3 @@ This workspace contains official companion plugins for Asterism. Clone this repo
 ## Plugins
 
 - [Apply Patch](plugins/apply-patch/README.md): freeform Directory writes and diff receipts.
-- [Harbor](plugins/harbor/README.md): run local Docker evaluations and inspect Terminal-Bench results (requires unattended-capable development host).

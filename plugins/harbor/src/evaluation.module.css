@@ -1,8 +1,0 @@
-.panel { display: grid; gap: 16px; width: min(100%, 520px); min-width: 0; padding: 16px; overflow-wrap: anywhere; overflow-y: auto; max-height: 75vh; grid-template-columns: minmax(0, 1fr); }
-.line { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-.stats { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); font-variant-numeric: tabular-nums; }
-.stats strong { display: block; font-size: 1.35em; }
-.muted, .stats small { color: var(--muted-foreground); font-size: 0.92em; }
-.fill { width: 100%; min-width: 0; }
-.panel summary { cursor: pointer; }
-.panel details[open] > * + * { margin-top: 12px; }
