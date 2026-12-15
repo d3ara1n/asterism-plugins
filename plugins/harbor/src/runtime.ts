@@ -2,12 +2,9 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
-import {
-  Agent, AgentTurnEnded, CancelAgent, ConversationEntry, SubmitAgentInput, decodeExecution, type AgentTurnEndReason,
-} from "@asterism-app/builtin-api/contracts";
-import {
-  definePlugin, implementCall, implementHeadlessCommand, PluginApiError, type ResourceRef,
-} from "@asterism-app/sdk/runtime";
+import { ConversationEntry } from "@asterism-app/builtin-api/contracts";
+import { runAgentTurn } from "@asterism-app/builtin-api/runtime";
+import { definePlugin, implementCall, implementHeadlessCommand, PluginApiError } from "@asterism-app/sdk/runtime";
 import {
   CompareJobs, HarborSettings, HarborTrialCommand, InspectEnvironment, ListJobs, ns, ReadJob, StartJob, StopJob, UploadJob,
 } from "./contracts.ts";
@@ -24,20 +21,6 @@ function writeJsonAtomic(filePath: string, value: unknown): void {
 
 function defaultJobsDir(configured: string): string {
   return configured.trim() ? resolve(configured.trim()) : join(homedir(), ".harbor", "jobs");
-}
-
-function extractFinalText(records: readonly import("@asterism-app/sdk/contracts").SessionRecord[], agentId: string, endNodeId: string | null): string | null {
-  const endIndex = endNodeId ? records.findIndex(record => record.id === endNodeId) : records.length - 1;
-  const slice = endIndex >= 0 ? records.slice(0, endIndex + 1) : records;
-  const parts: string[] = [];
-  for (const record of slice) {
-    if (record.source?.resource?.id !== agentId) continue;
-    const decoded = decodeExecution(record);
-    if (decoded?.status === "known" && decoded.data.block.kind === "text" && !decoded.data.block.phantom) {
-      parts.push(decoded.data.block.text);
-    }
-  }
-  return parts.length ? parts.join("\n\n") : null;
 }
 
 export default definePlugin({
@@ -67,55 +50,24 @@ export default definePlugin({
             },
           }, { signal: context.signal });
 
-          const agentRef: ResourceRef = { sessionId, id: agentId, kind: Agent.kind };
           const session = plugin.session(sessionId);
           const initialResourceIds = new Set(session.snapshot().resources.all().map(item => item.ref.id));
 
-          let resolveEnd!: (value: { reason: AgentTurnEndReason; position: string | null }) => void;
-          const end = new Promise<{ reason: AgentTurnEndReason; position: string | null }>(resolve => { resolveEnd = resolve; });
-          const subscription = plugin.ipc.events.subscribe(
-            AgentTurnEnded,
-            { source: { sessionId, resourceId: agentId }, signal: context.signal },
-            ({ data }) => {
-              if (data.settled) resolveEnd({ reason: data.reason, position: data.position.nodeId });
-            },
-          );
-          const onAbort = () => {
-            void session.invoke(CancelAgent, agentRef, {}).catch(() => {});
-          };
-          context.signal.addEventListener("abort", onAbort, { once: true });
-
-          let reason: AgentTurnEndReason = "cancelled";
-          let endNodeId: string | null = null;
-          try {
-            await subscription.ready;
-            context.signal.throwIfAborted();
-            await session.invoke(SubmitAgentInput, agentRef, {
-              submissionId: randomBytes(12).toString("base64url").slice(0, 16),
-              parts: [{ kind: "text", text: input.instruction }],
-              mode: "follow",
-              sender: { kind: "user" },
-            });
-            const outcome = await Promise.race([
-              end,
-              subscription.closed.then(async () => {
-                await session.invoke(CancelAgent, agentRef, {}).catch(() => {});
-                return { reason: "cancelled" as const, position: session.snapshot().position.nodeId };
-              }),
-            ]);
-            reason = outcome.reason;
-            endNodeId = outcome.position;
-          } finally {
-            context.signal.removeEventListener("abort", onAbort);
-            subscription.close();
-          }
+          // Always run evaluation trials with interactive: false so even desktop-attached runs stay unattended.
+          const outcome = await runAgentTurn(plugin, {
+            sessionId,
+            agentId,
+            submissionId: randomBytes(12).toString("base64url").slice(0, 16),
+            parts: [{ kind: "text", text: input.instruction }],
+            interactive: false,
+            signal: context.signal,
+          });
 
           const snapshot = session.snapshot();
           const records = snapshot.records.all({ scope: "timeline" });
           const resourcesCreated = snapshot.resources.all()
             .filter(item => !initialResourceIds.has(item.ref.id))
             .map(item => item.ref.kind);
-          const text = extractFinalText(records, agentId, endNodeId);
 
           const { trajectory, usage } = buildAtifTrajectory({
             sessionId,
@@ -126,9 +78,9 @@ export default definePlugin({
             modelName: input.modelLabel ?? input.model ?? null,
             thinking: input.thinking,
             role: input.agent,
-            reason,
+            reason: outcome.reason,
             records,
-            endNodeId,
+            endNodeId: outcome.position,
             durationMs: Date.now() - startedAt,
             resourcesCreated,
           });
@@ -139,7 +91,7 @@ export default definePlugin({
             writeJsonAtomic(resolve(input.metadataPath), {
               sessionId,
               agentId,
-              reason,
+              reason: outcome.reason,
               steps: trajectory.steps.length,
               resourcesCreated,
               usage: { ...usage, models: [...usage.models] },
@@ -150,8 +102,8 @@ export default definePlugin({
           return {
             sessionId,
             agentId,
-            reason,
-            text,
+            reason: outcome.reason,
+            text: outcome.text,
             trajectoryPath,
             steps: trajectory.steps.length,
             resourcesCreated,
