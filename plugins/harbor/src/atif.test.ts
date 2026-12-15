@@ -19,7 +19,7 @@ function record(id: string, sequence: number, contractId: string, data: unknown,
 }
 
 describe("buildAtifTrajectory", () => {
-  it("groups response blocks into ATIF-v1.8 steps, preserves reasoning/tool calls, and includes session-wide metrics", () => {
+  it("groups response blocks into ATIF-v1.8 steps and aggregates metrics across primary and child agents up to endNodeId", () => {
     const records: SessionRecord[] = [
       record("r1", 1, Execution.id, {
         type: "block",
@@ -44,7 +44,20 @@ describe("buildAtifTrajectory", () => {
         },
         output: { kind: "succeeded", data: { resource_id: "term-1" }, model: [{ kind: "text", text: '{"resource_id":"term-1"}' }] },
       }),
-      record("r3", 3, Execution.id, {
+      // Child agent request in the same session should count toward session-wide final_metrics.
+      record("r2b", 3, Execution.id, {
+        type: "block",
+        block: {
+          responseId: "sub-1", requestParentId: null, ordinal: 0, complete: true, continuation: null, phantom: false,
+          source: { model: "openai/gpt-5", adapter: "openai", scope: "main" },
+          kind: "text", text: "Subagent report.",
+          completion: {
+            usage: { input: 150, output: 50, total: 200, reasoning: null, cacheRead: null, cacheWrite: null },
+            finishReason: "stop", rawFinishReason: "stop", providerResponseId: "p-sub",
+          },
+        },
+      }, "subagent-1"),
+      record("r3", 4, Execution.id, {
         type: "block",
         block: {
           responseId: "resp-2", requestParentId: "r2", ordinal: 0, complete: true, continuation: null, phantom: false,
@@ -57,7 +70,7 @@ describe("buildAtifTrajectory", () => {
         },
       }),
       // Later record beyond endNodeId must be excluded.
-      record("r4", 4, Execution.id, {
+      record("r4", 5, Execution.id, {
         type: "block",
         block: {
           responseId: "resp-3", requestParentId: "r3", ordinal: 0, complete: true, continuation: null, phantom: false,
@@ -67,7 +80,7 @@ describe("buildAtifTrajectory", () => {
       }),
     ];
 
-    const trajectory = buildAtifTrajectory({
+    const { trajectory, usage } = buildAtifTrajectory({
       sessionId: "s-1",
       agentId: "agent-1",
       instruction: "Fix the failing build.",
@@ -79,19 +92,7 @@ describe("buildAtifTrajectory", () => {
       reason: "completed",
       records,
       endNodeId: "r3",
-      usage: {
-        requests: 3, // includes a subagent request
-        toolCalls: 4,
-        inputTokens: 450,
-        outputTokens: 120,
-        totalTokens: 570,
-        reasoningTokens: 20,
-        cacheReadTokens: 100,
-        cacheWriteTokens: 0,
-        costUsd: 0.0125,
-        durationMs: 4200,
-        models: ["openai/gpt-5"],
-      },
+      durationMs: 4200,
       resourcesCreated: ["asterism.builtin/terminal"],
     });
 
@@ -104,8 +105,11 @@ describe("buildAtifTrajectory", () => {
     assert.equal(trajectory.steps[1]?.metrics?.prompt_tokens, 100);
     assert.equal(trajectory.steps[2]?.message, "Fixed the bug and verified tests.");
     assert.equal(trajectory.final_metrics.total_prompt_tokens, 450);
-    assert.equal(trajectory.final_metrics.total_cost_usd, 0.0125);
+    assert.equal(trajectory.final_metrics.total_completion_tokens, 120);
+    assert.equal(trajectory.final_metrics.total_cached_tokens, 100);
     assert.equal(trajectory.final_metrics.total_steps, 3);
+    assert.equal(usage.requests, 3);
+    assert.equal(usage.reasoningTokens, 20);
     assert.deepEqual(trajectory.final_metrics.extra?.resources_created, ["asterism.builtin/terminal"]);
   });
 });

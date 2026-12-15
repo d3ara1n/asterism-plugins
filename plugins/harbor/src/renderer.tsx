@@ -396,6 +396,7 @@ function HarborSettingsPage() {
   const [harborCommand, setHarborCommand] = useState(config.value.harborCommand);
   const [jobsDir, setJobsDir] = useState(config.value.jobsDir);
   const [headlessBundlePath, setHeadlessBundlePath] = useState(config.value.headlessBundlePath);
+  const [configPath, setConfigPath] = useState(config.value.configPath);
   const [extraPlugins, setExtraPlugins] = useState(config.value.extraPlugins.join("\n"));
   const [saved, setSaved] = useState(false);
 
@@ -403,6 +404,7 @@ function HarborSettingsPage() {
     setHarborCommand(config.value.harborCommand);
     setJobsDir(config.value.jobsDir);
     setHeadlessBundlePath(config.value.headlessBundlePath);
+    setConfigPath(config.value.configPath);
     setExtraPlugins(config.value.extraPlugins.join("\n"));
   }, [config.value]);
 
@@ -412,6 +414,7 @@ function HarborSettingsPage() {
       harborCommand: harborCommand.trim() || "harbor",
       jobsDir: jobsDir.trim(),
       headlessBundlePath: headlessBundlePath.trim(),
+      configPath: configPath.trim(),
       extraPlugins: extraPlugins.split(/\r?\n/u).map(s => s.trim()).filter(Boolean),
     });
     setSaved(true);
@@ -431,6 +434,10 @@ function HarborSettingsPage() {
         <label className={styles.field}>
           <span className={styles.label}>{i18n.text(messages.headlessBundle)}</span>
           <input className={styles.input} value={headlessBundlePath} onChange={e => setHeadlessBundlePath(e.target.value)} placeholder="/path/to/asterism/dist/headless" />
+        </label>
+        <label className={styles.field}>
+          <span className={styles.label}>{i18n.text(messages.configPath)}</span>
+          <input className={styles.input} value={configPath} onChange={e => setConfigPath(e.target.value)} placeholder="Defaults to local Asterism configuration.json" />
         </label>
         <label className={styles.field}>
           <span className={styles.label}>{i18n.text(messages.extraPlugins)}</span>

@@ -8,8 +8,10 @@ export const harborSettingsSchema = z.strictObject({
   harborCommand: z.string().trim().min(1).default("harbor"),
   /** Directory where Harbor stores job folders. Empty resolves to ~/.harbor/jobs. */
   jobsDir: z.string().trim().default(""),
-  /** Path to the packaged portable asterism-headless bundle used by BaseInstalledAgent. */
+  /** Path to the packaged portable @asterism-app/headless bundle used by BaseInstalledAgent. */
   headlessBundlePath: z.string().trim().default(""),
+  /** Optional path to an Asterism configuration.json copied into containers; empty resolves the local Asterism configuration. */
+  configPath: z.string().trim().default(""),
   /** Optional extra plugin directories loaded into task containers (for example apply-patch). */
   extraPlugins: z.array(z.string().trim().min(1)).default([]),
 });
@@ -19,10 +21,11 @@ export const HarborSettings = ns.config(harborSettingsSchema, {
   harborCommand: "harbor",
   jobsDir: "",
   headlessBundlePath: "",
+  configPath: "",
   extraPlugins: [],
 });
 
-export const sessionUsageSchema = z.strictObject({
+export const trialUsageSchema = z.strictObject({
   requests: z.number().int().nonnegative(),
   toolCalls: z.number().int().nonnegative(),
   inputTokens: z.number().int().nonnegative().nullable(),
@@ -31,7 +34,6 @@ export const sessionUsageSchema = z.strictObject({
   reasoningTokens: z.number().int().nonnegative().nullable(),
   cacheReadTokens: z.number().int().nonnegative().nullable(),
   cacheWriteTokens: z.number().int().nonnegative().nullable(),
-  costUsd: z.number().nonnegative().nullable(),
   durationMs: z.number().nonnegative(),
   models: z.array(z.string()),
 });
@@ -59,7 +61,7 @@ export const HarborTrialOutput = z.strictObject({
   trajectoryPath: z.string().nullable(),
   steps: z.number().int().nonnegative(),
   resourcesCreated: z.array(z.string()),
-  usage: sessionUsageSchema,
+  usage: trialUsageSchema,
 });
 export type HarborTrialOutputData = z.infer<typeof HarborTrialOutput>;
 
@@ -81,6 +83,7 @@ export const messages = ns.messages("en", {
   harborCli: { id: "field.harborCli", defaultMessage: "Harbor CLI" },
   jobsDir: { id: "field.jobsDir", defaultMessage: "Jobs directory" },
   headlessBundle: { id: "field.headlessBundle", defaultMessage: "Headless bundle path" },
+  configPath: { id: "field.configPath", defaultMessage: "Asterism configuration.json path" },
   extraPlugins: { id: "field.extraPlugins", defaultMessage: "Extra container plugins (one path per line)" },
   dataset: { id: "field.dataset", defaultMessage: "Dataset or task" },
   environment: { id: "field.environment", defaultMessage: "Sandbox environment" },

@@ -1,6 +1,18 @@
 import { decodeExecution } from "@asterism-app/builtin-api/contracts";
-import type { Json, SessionRecord } from "@asterism-app/sdk/contracts";
-import type { SessionUsageSummary } from "@asterism-app/sdk/runtime";
+import type { Json, SessionRecord, Usage } from "@asterism-app/sdk/contracts";
+
+export interface TrialUsageSummary {
+  readonly requests: number;
+  readonly toolCalls: number;
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly totalTokens: number | null;
+  readonly reasoningTokens: number | null;
+  readonly cacheReadTokens: number | null;
+  readonly cacheWriteTokens: number | null;
+  readonly durationMs: number;
+  readonly models: readonly string[];
+}
 
 export interface AtifToolCall {
   readonly tool_call_id: string;
@@ -48,7 +60,6 @@ export interface AtifTrajectory {
     readonly total_prompt_tokens?: number;
     readonly total_completion_tokens?: number;
     readonly total_cached_tokens?: number;
-    readonly total_cost_usd?: number;
     readonly total_steps: number;
     readonly extra?: Record<string, unknown>;
   };
@@ -67,7 +78,7 @@ export interface BuildAtifOptions {
   readonly reason: string;
   readonly records: readonly SessionRecord[];
   readonly endNodeId: string | null;
-  readonly usage: SessionUsageSummary;
+  readonly durationMs: number;
   readonly resourcesCreated: readonly string[];
 }
 
@@ -87,13 +98,84 @@ function formatToolOutcome(outcome: { kind: string; model: readonly { kind: stri
 }
 
 /**
+ * Summarize model requests, tool calls, and token usage recorded on timeline execution blocks
+ * across the primary Agent and any child/subagent resources created during the trial.
+ */
+export function summarizeTrialUsage(
+  records: readonly SessionRecord[],
+  endNodeId: string | null,
+  durationMs: number,
+): TrialUsageSummary {
+  const endIndex = endNodeId ? records.findIndex(record => record.id === endNodeId) : records.length - 1;
+  const bounded = endIndex >= 0 ? records.slice(0, endIndex + 1) : records;
+  const responses = new Map<string, { model: string; usage: Usage | null }>();
+  let toolCalls = 0;
+  const modelOrder: string[] = [];
+  const seenModels = new Set<string>();
+
+  for (const record of bounded) {
+    const decoded = decodeExecution(record);
+    if (decoded?.status !== "known") continue;
+    const block = decoded.data.block;
+    if (block.phantom) continue;
+    if (block.kind === "toolcall") toolCalls++;
+    const key = `${record.source?.resource?.id ?? ""}:${block.responseId}`;
+    const existing = responses.get(key);
+    const usage = block.completion?.usage ?? existing?.usage ?? null;
+    responses.set(key, { model: block.source.model, usage });
+    if (block.source.model && !seenModels.has(block.source.model)) {
+      seenModels.add(block.source.model);
+      modelOrder.push(block.source.model);
+    }
+  }
+
+  const allResponses = [...responses.values()];
+  const sumComplete = (pick: (u: Usage) => number | null): number | null => {
+    if (!allResponses.length) return null;
+    let total = 0;
+    for (const item of allResponses) {
+      const value = item.usage ? pick(item.usage) : null;
+      if (value === null) return null;
+      total += value;
+    }
+    return total;
+  };
+  const sumReported = (pick: (u: Usage) => number | null): number | null => {
+    let total = 0;
+    let count = 0;
+    for (const item of allResponses) {
+      const value = item.usage ? pick(item.usage) : null;
+      if (value !== null) {
+        total += value;
+        count++;
+      }
+    }
+    return count > 0 ? total : null;
+  };
+
+  return {
+    requests: allResponses.length,
+    toolCalls,
+    inputTokens: sumComplete(u => u.input),
+    outputTokens: sumComplete(u => u.output),
+    totalTokens: sumComplete(u => u.total),
+    reasoningTokens: sumReported(u => u.reasoning),
+    cacheReadTokens: sumReported(u => u.cacheRead),
+    cacheWriteTokens: sumReported(u => u.cacheWrite),
+    durationMs: Math.max(0, Math.round(durationMs)),
+    models: modelOrder,
+  };
+}
+
+/**
  * Materialize an ATIF-v1.8 trajectory from native Asterism execution records.
  * Groups blocks belonging to the same model responseId into one coherent agent step while preserving
- * reasoning content, tool calls, observations, per-turn token counts, and session-wide totals (including subagents).
+ * reasoning content, tool calls, observations, per-turn token counts, and session-wide usage totals.
  */
-export function buildAtifTrajectory(options: BuildAtifOptions): AtifTrajectory {
+export function buildAtifTrajectory(options: BuildAtifOptions): { trajectory: AtifTrajectory; usage: TrialUsageSummary } {
   const endIndex = options.endNodeId ? options.records.findIndex(record => record.id === options.endNodeId) : options.records.length - 1;
   const bounded = endIndex >= 0 ? options.records.slice(0, endIndex + 1) : options.records;
+  const usage = summarizeTrialUsage(options.records, options.endNodeId, options.durationMs);
 
   const steps: AtifStep[] = [{
     step_id: 1,
@@ -171,34 +253,34 @@ export function buildAtifTrajectory(options: BuildAtifOptions): AtifTrajectory {
       });
     }
 
-    const usage = block.completion?.usage;
-    if (usage) {
+    const stepUsage = block.completion?.usage;
+    if (stepUsage) {
       const metrics: Record<string, unknown> = {};
-      if (usage.input !== null) metrics.prompt_tokens = usage.input;
-      if (usage.output !== null) metrics.completion_tokens = usage.output;
-      if (usage.cacheRead !== null) metrics.cached_tokens = usage.cacheRead;
+      if (stepUsage.input !== null) metrics.prompt_tokens = stepUsage.input;
+      if (stepUsage.output !== null) metrics.completion_tokens = stepUsage.output;
+      if (stepUsage.cacheRead !== null) metrics.cached_tokens = stepUsage.cacheRead;
       const extra: Record<string, unknown> = {};
-      if (usage.reasoning !== null) extra.reasoning_tokens = usage.reasoning;
-      if (usage.cacheWrite !== null) extra.cache_write_tokens = usage.cacheWrite;
-      if (usage.total !== null) extra.total_tokens = usage.total;
+      if (stepUsage.reasoning !== null) extra.reasoning_tokens = stepUsage.reasoning;
+      if (stepUsage.cacheWrite !== null) extra.cache_write_tokens = stepUsage.cacheWrite;
+      if (stepUsage.total !== null) extra.total_tokens = stepUsage.total;
       if (Object.keys(extra).length) metrics.extra = extra;
       if (Object.keys(metrics).length) current.metrics = metrics as AtifStepMetrics;
     }
   }
   flush();
 
-  const resolvedModel = options.modelName ?? options.usage.models[0] ?? undefined;
+  const resolvedModel = options.modelName ?? usage.models[0] ?? undefined;
   const finalExtra: Record<string, unknown> = {
-    total_requests: options.usage.requests,
-    total_tool_calls: options.usage.toolCalls,
-    duration_ms: options.usage.durationMs,
+    total_requests: usage.requests,
+    total_tool_calls: usage.toolCalls,
+    duration_ms: usage.durationMs,
     reason: options.reason,
     resources_created: [...options.resourcesCreated],
   };
-  if (options.usage.reasoningTokens !== null) finalExtra.total_reasoning_tokens = options.usage.reasoningTokens;
-  if (options.usage.cacheWriteTokens !== null) finalExtra.total_cache_write_tokens = options.usage.cacheWriteTokens;
+  if (usage.reasoningTokens !== null) finalExtra.total_reasoning_tokens = usage.reasoningTokens;
+  if (usage.cacheWriteTokens !== null) finalExtra.total_cache_write_tokens = usage.cacheWriteTokens;
 
-  return {
+  const trajectory: AtifTrajectory = {
     schema_version: "ATIF-v1.8",
     session_id: options.sessionId,
     agent: {
@@ -212,16 +294,16 @@ export function buildAtifTrajectory(options: BuildAtifOptions): AtifTrajectory {
     },
     steps,
     final_metrics: {
-      ...(options.usage.inputTokens !== null ? { total_prompt_tokens: options.usage.inputTokens } : {}),
-      ...(options.usage.outputTokens !== null ? { total_completion_tokens: options.usage.outputTokens } : {}),
-      ...(options.usage.cacheReadTokens !== null ? { total_cached_tokens: options.usage.cacheReadTokens } : {}),
-      ...(options.usage.costUsd !== null ? { total_cost_usd: options.usage.costUsd } : {}),
+      ...(usage.inputTokens !== null ? { total_prompt_tokens: usage.inputTokens } : {}),
+      ...(usage.outputTokens !== null ? { total_completion_tokens: usage.outputTokens } : {}),
+      ...(usage.cacheReadTokens !== null ? { total_cached_tokens: usage.cacheReadTokens } : {}),
       total_steps: steps.length,
       extra: finalExtra,
     },
     extra: {
       harness: "asterism",
-      models_observed: [...options.usage.models],
+      models_observed: [...usage.models],
     },
   };
+  return { trajectory, usage };
 }

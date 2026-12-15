@@ -1,12 +1,16 @@
 """Standard Harbor BaseInstalledAgent running native Asterism headless inside task sandboxes.
 
+Asterism models and providers are configured in Asterism's own configuration.json (created via the desktop UI
+or edited directly). This adapter copies that standard configuration.json into the task sandbox's --data-dir
+and runs Asterism headless without synthesizing a separate provider/model resolver.
+
 Usage with Harbor CLI (Docker, Modal, Daytona, E2B):
     PYTHONPATH=/path/to/plugins/harbor/python harbor run \\
       -d terminal-bench/terminal-bench-2-1 \\
       --agent-import-path asterism_harbor.agent:AsterismAgent \\
       -m openai/gpt-5 \\
       --ak headless_bundle_path=/path/to/asterism/dist/headless \\
-      --ak harbor_plugin_path=/path/to/asterism-plugins/plugins/harbor \\
+      --ak config_path=/path/to/configuration.json \\
       -e modal -k 5 --upload --public
 """
 
@@ -15,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -32,15 +37,6 @@ _REMOTE_EXTRA_PLUGINS = f"{_REMOTE_ROOT}/plugins/extra"
 _REMOTE_DATA_DIR = "/tmp/asterism-trial"
 _REMOTE_LOGS_DIR = "/logs/agent"
 
-_PROVIDER_DEFAULTS: dict[str, tuple[str, str, str]] = {
-    # provider_prefix -> (asterism_protocol, default_base_url, env_key)
-    "openai": ("openai-responses", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-    "anthropic": ("anthropic", "https://api.anthropic.com", "ANTHROPIC_API_KEY"),
-    "google": ("google", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
-    "gemini": ("google", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
-    "openrouter": ("openai-completions", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-}
-
 
 def _pack_directory(source: Path, dest_tar: Path) -> None:
     def _filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
@@ -53,90 +49,35 @@ def _pack_directory(source: Path, dest_tar: Path) -> None:
         tar.add(source, arcname=".", filter=_filter)
 
 
-def _split_model(model_name: str) -> tuple[str, str]:
-    if "/" in model_name:
-        provider, model_id = model_name.split("/", 1)
-        return provider.strip().lower(), model_id.strip()
-    return "openai", model_name.strip()
+def _default_app_data_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support"
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        return Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return Path(xdg) if xdg else Path.home() / ".config"
 
 
-def _resolve_provider(provider: str, overrides: dict[str, Any]) -> tuple[str, str, str]:
-    protocol, default_url, default_env = _PROVIDER_DEFAULTS.get(
-        provider, ("openai-completions", "", f"{provider.upper()}_API_KEY")
+def resolve_asterism_config_path(config_path: str | None = None) -> Path:
+    """Locate the standard Asterism configuration.json to copy into task sandboxes."""
+    explicit = config_path or os.environ.get("ASTERISM_CONFIG_PATH")
+    if explicit:
+        candidate = Path(explicit).expanduser().resolve()
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Asterism configuration file not found at '{candidate}'.")
+        return candidate
+
+    app_data = _default_app_data_dir()
+    for folder in ("dev.dearain.asterism", "dev.dearain.asterism.dev"):
+        candidate = app_data / folder / "configuration.json"
+        if candidate.is_file():
+            return candidate
+
+    raise FileNotFoundError(
+        "No Asterism configuration.json found. Configure providers and models in Asterism first, "
+        "or pass --ak config_path=/path/to/configuration.json (or set ASTERISM_CONFIG_PATH)."
     )
-    protocol = str(overrides.get("protocol") or protocol)
-    base_url = str(
-        overrides.get("base_url")
-        or os.environ.get(f"{provider.upper()}_BASE_URL")
-        or os.environ.get("ASTERISM_BASE_URL")
-        or default_url
-    )
-    api_key = str(
-        overrides.get("api_key")
-        or os.environ.get(default_env)
-        or os.environ.get("ASTERISM_API_KEY")
-        or ""
-    )
-    if not base_url:
-        raise ValueError(f"Base URL required for provider '{provider}'. Set {provider.upper()}_BASE_URL or --ak base_url=...")
-    return protocol, base_url, api_key
-
-
-def build_asterism_configuration(
-    model_name: str,
-    overrides: dict[str, Any],
-) -> tuple[dict[str, Any], str]:
-    """Generate a clean v24 Asterism configuration.json targeting the requested provider/model."""
-    provider_id, model_id = _split_model(model_name)
-    protocol, base_url, api_key = _resolve_provider(provider_id, overrides)
-    expression = f"{provider_id}/{model_id}"
-    config = {
-        "version": 24,
-        "mcp": {"servers": []},
-        "mcpAuthorizations": {},
-        "shell": {"selected": "auto", "profiles": []},
-        "sessionEntry": None,
-        "sessionLifecycle": {"retentionDays": 30, "sleepDays": 7, "archiveDays": None},
-        "showUsage": True,
-        "usageBudget": None,
-        "disabledSkills": [],
-        "messagingConnections": [],
-        "webProviders": [],
-        "languageModelProviders": [
-            {
-                "id": provider_id,
-                "name": provider_id,
-                "protocol": protocol,
-                "baseUrl": base_url,
-                "enabled": True,
-                "auth": "api_key" if api_key else "none",
-                "apiKey": api_key,
-                "compatibility": [],
-            }
-        ],
-        "languageModels": [
-            {
-                "providerId": provider_id,
-                "modelId": model_id,
-                "name": model_id,
-                "enabled": True,
-                "contextWindow": overrides.get("context_window"),
-                "cost": None,
-                "compatibility": [],
-                "capabilities": {
-                    "reasoning": True,
-                    "tools": True,
-                    "thinkingLevels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-                },
-                "generation": {
-                    "temperature": None,
-                    "topP": None,
-                    "maxOutputTokens": None,
-                },
-            }
-        ],
-    }
-    return config, expression
 
 
 class AsterismAgent(BaseInstalledAgent):
@@ -150,14 +91,11 @@ class AsterismAgent(BaseInstalledAgent):
         model_name: str | None = None,
         headless_bundle_path: str | None = None,
         harbor_plugin_path: str | None = None,
+        config_path: str | None = None,
         extra_plugins: str | list[str] | None = None,
         role: str = "general",
         reasoning_effort: str | None = None,
         creations: str | list[str] | None = None,
-        protocol: str | None = None,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        context_window: int | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
@@ -166,6 +104,7 @@ class AsterismAgent(BaseInstalledAgent):
         ).expanduser()
         default_plugin = Path(__file__).resolve().parents[2]
         self._harbor_plugin = Path(harbor_plugin_path).expanduser() if harbor_plugin_path else default_plugin
+        self._config_path = config_path
         if isinstance(extra_plugins, str):
             self._extra_plugins = [Path(p.strip()).expanduser() for p in extra_plugins.split(",") if p.strip()]
         else:
@@ -176,12 +115,6 @@ class AsterismAgent(BaseInstalledAgent):
             self._creations = list(creations or [])
         self._role = role
         self._reasoning_effort = reasoning_effort
-        self._overrides = {
-            "protocol": protocol,
-            "base_url": base_url,
-            "api_key": api_key,
-            "context_window": context_window,
-        }
 
     @staticmethod
     def name() -> str:
@@ -199,7 +132,7 @@ class AsterismAgent(BaseInstalledAgent):
     async def install(self, environment: BaseEnvironment) -> None:
         if not self._headless_bundle.is_dir():
             raise FileNotFoundError(
-                f"Portable Asterism headless bundle not found at '{self._headless_bundle}'. "
+                f"Portable @asterism-app/headless bundle not found at '{self._headless_bundle}'. "
                 "Run `npm run package:headless` in the asterism repository and pass --ak headless_bundle_path=..."
             )
         if not (self._harbor_plugin / "dist").is_dir():
@@ -257,10 +190,7 @@ class AsterismAgent(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        if not self.model_name:
-            raise ValueError("AsterismAgent requires --model / -m (for example openai/gpt-5).")
-
-        config, model_expression = build_asterism_configuration(self.model_name, self._overrides)
+        source_config = resolve_asterism_config_path(self._config_path)
         cwd_res = await self.exec_as_agent(environment, command="pwd")
         task_cwd = (cwd_res.stdout or "/app").strip().splitlines()[-1].strip() or "/app"
 
@@ -268,28 +198,25 @@ class AsterismAgent(BaseInstalledAgent):
             "instruction": instruction,
             "cwd": task_cwd,
             "agent": self._role,
-            "model": model_expression,
+            "model": self.model_name or None,
             "thinking": self._reasoning_effort,
             "creations": self._creations,
             "agentName": self.name(),
             "agentVersion": self.version(),
-            "modelLabel": self.model_name,
+            "modelLabel": self.model_name or None,
             "trajectoryPath": f"{_REMOTE_LOGS_DIR}/trajectory.json",
             "metadataPath": f"{_REMOTE_LOGS_DIR}/trial-meta.json",
         }
 
         with tempfile.TemporaryDirectory(prefix="asterism-trial-cfg-") as tmp:
-            tmp_dir = Path(tmp)
-            cfg_file = tmp_dir / "configuration.json"
-            in_file = tmp_dir / "input.json"
-            cfg_file.write_text(json.dumps(config, indent=2), encoding="utf-8")
+            in_file = Path(tmp) / "input.json"
             in_file.write_text(json.dumps(trial_input, indent=2), encoding="utf-8")
 
             await self.exec_as_agent(
                 environment,
                 command=f"rm -rf {_REMOTE_DATA_DIR} && mkdir -p {_REMOTE_DATA_DIR} {_REMOTE_LOGS_DIR}",
             )
-            await environment.upload_file(cfg_file, f"{_REMOTE_DATA_DIR}/configuration.json")
+            await environment.upload_file(source_config, f"{_REMOTE_DATA_DIR}/configuration.json")
             await environment.upload_file(in_file, f"{_REMOTE_DATA_DIR}/input.json")
 
         plugin_flags = [f"--plugin {shlex.quote(_REMOTE_PLUGIN)}"]
@@ -302,7 +229,6 @@ class AsterismAgent(BaseInstalledAgent):
             f"--data-dir {shlex.quote(_REMOTE_DATA_DIR)} "
             f"{' '.join(plugin_flags)} "
             f"--input-file {shlex.quote(f'{_REMOTE_DATA_DIR}/input.json')} "
-            f"--no-user-skills "
             f"> {shlex.quote(f'{_REMOTE_LOGS_DIR}/headless-stdout.json')} "
             f"2> {shlex.quote(f'{_REMOTE_LOGS_DIR}/headless-stderr.log')}"
         )

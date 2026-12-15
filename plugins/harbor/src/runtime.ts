@@ -56,6 +56,7 @@ export default definePlugin({
     return {
       entries: [
         implementEntry(HarborTrialEntry, async (input, context) => {
+          const startedAt = Date.now();
           const cwd = resolve(input.cwd);
           const extraCreations = [...new Set(input.creations.map(id => id.trim()).filter(Boolean))];
           let agentRef!: ResourceRef;
@@ -103,7 +104,6 @@ export default definePlugin({
               mode: "follow",
               sender: { kind: "user" },
             });
-            const usage = plugin.telemetry.sessionUsage(sessionId);
             return {
               sessionId,
               agentId: agentRef.id,
@@ -112,7 +112,18 @@ export default definePlugin({
               trajectoryPath: null,
               steps: 0,
               resourcesCreated: [],
-              usage: { ...usage, models: [...usage.models] },
+              usage: {
+                requests: 0,
+                toolCalls: 0,
+                inputTokens: null,
+                outputTokens: null,
+                totalTokens: null,
+                reasoningTokens: null,
+                cacheReadTokens: null,
+                cacheWriteTokens: null,
+                durationMs: Math.max(0, Date.now() - startedAt),
+                models: [],
+              },
             };
           }
 
@@ -135,7 +146,6 @@ export default definePlugin({
           try {
             await subscription.ready;
             context.signal.throwIfAborted();
-            context.emit({ stage: "running", sessionId, agentId: agentRef.id });
             await session.invoke(SubmitAgentInput, agentRef, {
               submissionId: randomBytes(12).toString("base64url").slice(0, 16),
               parts: [{ kind: "text", text: input.instruction }],
@@ -158,25 +168,24 @@ export default definePlugin({
 
           const snapshot = session.snapshot();
           const records = snapshot.records.all({ scope: "timeline" });
-          const usage = plugin.telemetry.sessionUsage(sessionId);
           const resourcesCreated = snapshot.resources.all()
             .filter(item => !initialResourceIds.has(item.ref.id))
             .map(item => item.ref.kind);
           const text = extractFinalText(records, agentRef.id, endNodeId);
 
-          const trajectory = buildAtifTrajectory({
+          const { trajectory, usage } = buildAtifTrajectory({
             sessionId,
             agentId: agentRef.id,
             instruction: input.instruction,
             agentName: input.agentName,
             agentVersion: input.agentVersion,
-            modelName: input.modelLabel ?? input.model ?? usage.models[0] ?? null,
+            modelName: input.modelLabel ?? input.model ?? null,
             thinking: input.thinking,
             role: input.agent,
             reason,
             records,
             endNodeId,
-            usage: { ...usage, models: [...usage.models] },
+            durationMs: Date.now() - startedAt,
             resourcesCreated,
           });
 
@@ -194,7 +203,6 @@ export default definePlugin({
             });
           }
 
-          context.emit({ stage: "finished", sessionId, reason, steps: trajectory.steps.length, resourcesCreated });
           return {
             sessionId,
             agentId: agentRef.id,
@@ -260,6 +268,9 @@ export default definePlugin({
           ];
           if (config.headlessBundlePath.trim()) {
             args.push("--ak", `headless_bundle_path=${resolve(config.headlessBundlePath.trim())}`);
+          }
+          if (config.configPath.trim()) {
+            args.push("--ak", `config_path=${resolve(config.configPath.trim())}`);
           }
           if (input.thinking) args.push("--ak", `reasoning_effort=${input.thinking}`);
           if (input.creations.length) args.push("--ak", `creations=${input.creations.join(",")}`);
