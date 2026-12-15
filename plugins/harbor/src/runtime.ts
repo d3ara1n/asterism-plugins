@@ -2,9 +2,11 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
-import { ConversationEntry } from "@asterism-app/builtin-api/contracts";
-import { runAgentTurn } from "@asterism-app/builtin-api/runtime";
-import { definePlugin, implementCall, implementHeadlessCommand, PluginApiError } from "@asterism-app/sdk/runtime";
+import {
+  Agent, AgentTurnEnded, CancelAgent, ConversationEntry, SubmitAgentInput, decodeExecution,
+  type AgentTurnEndReason,
+} from "@asterism-app/builtin-api/contracts";
+import { definePlugin, implementCall, implementHeadlessCommand, PluginApiError, type ResourceRef } from "@asterism-app/sdk/runtime";
 import {
   CompareJobs, HarborSettings, HarborTrialCommand, InspectEnvironment, ListJobs, ns, ReadJob, StartJob, StopJob, UploadJob,
 } from "./contracts.ts";
@@ -51,20 +53,60 @@ export default definePlugin({
           }, { signal: context.signal });
 
           const session = plugin.session(sessionId);
+          const agentRef: ResourceRef = { sessionId, id: agentId, kind: Agent.kind };
           const initialResourceIds = new Set(session.snapshot().resources.all().map(item => item.ref.id));
 
           // Always run evaluation trials with interactive: false so even desktop-attached runs stay unattended.
-          const outcome = await runAgentTurn(plugin, {
-            sessionId,
-            agentId,
-            submissionId: randomBytes(12).toString("base64url").slice(0, 16),
-            parts: [{ kind: "text", text: input.instruction }],
-            interactive: false,
-            signal: context.signal,
-          });
+          type Boundary = { reason: AgentTurnEndReason; position: string | null; inputId: string | null };
+          let resolveEnd!: (value: Boundary) => void;
+          let rejectEnd!: (error: unknown) => void;
+          const end = new Promise<Boundary>((resolve, reject) => { resolveEnd = resolve; rejectEnd = reject; });
+          const endedSub = plugin.ipc.events.subscribe(
+            AgentTurnEnded,
+            { source: { sessionId, resourceId: agentId } },
+            ({ data }) => {
+              if (data.settled) resolveEnd({ reason: data.reason, position: data.position.nodeId, inputId: data.inputId });
+            },
+          );
+          const onAbort = () => { void session.invoke(CancelAgent, agentRef, {}).catch(rejectEnd); };
+          let outcome: Boundary;
+          try {
+            await endedSub.ready;
+            context.signal.throwIfAborted();
+            await session.invoke(SubmitAgentInput, agentRef, {
+              submissionId: randomBytes(12).toString("base64url").slice(0, 16),
+              parts: [{ kind: "text", text: input.instruction }],
+              mode: "follow",
+              sender: { kind: "user" },
+              interactive: false,
+            }, { signal: context.signal });
+            if (context.signal.aborted) onAbort();
+            else context.signal.addEventListener("abort", onAbort, { once: true });
+            const settled = await Promise.race([end, endedSub.closed]);
+            if (!("inputId" in settled)) {
+              throw new PluginApiError("unavailable", "Execution ended without an observable history boundary.");
+            }
+            outcome = settled;
+          } finally {
+            context.signal.removeEventListener("abort", onAbort);
+            endedSub.close();
+          }
 
           const snapshot = session.snapshot();
           const records = snapshot.records.all({ scope: "timeline" });
+          const startIndex = outcome.inputId ? records.findIndex(record => record.id === outcome.inputId) + 1 : 0;
+          const endIndex = outcome.position ? records.findIndex(record => record.id === outcome.position) : records.length - 1;
+          const texts: string[] = [];
+          if (endIndex >= startIndex) {
+            for (const record of records.slice(Math.max(0, startIndex), endIndex + 1)) {
+              if (record.source?.resource?.id !== agentId) continue;
+              const decoded = decodeExecution(record);
+              if (decoded?.status === "known" && decoded.data.block.kind === "text" && !decoded.data.block.phantom) {
+                texts.push(decoded.data.block.text);
+              }
+            }
+          }
+          const finalText = texts.length ? texts.join("\n\n") : null;
           const resourcesCreated = snapshot.resources.all()
             .filter(item => !initialResourceIds.has(item.ref.id))
             .map(item => item.ref.kind);
@@ -103,7 +145,7 @@ export default definePlugin({
             sessionId,
             agentId,
             reason: outcome.reason,
-            text: outcome.text,
+            text: finalText,
             trajectoryPath,
             steps: trajectory.steps.length,
             resourcesCreated,
