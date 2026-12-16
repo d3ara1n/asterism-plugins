@@ -93,6 +93,7 @@ class AsterismAgent(BaseInstalledAgent):
         harbor_plugin_path: str | None = None,
         config_path: str | None = None,
         extra_plugins: str | list[str] | None = None,
+        host_relay: int | None = None,
         role: str = "general",
         reasoning_effort: str | None = None,
         creations: str | list[str] | None = None,
@@ -113,6 +114,9 @@ class AsterismAgent(BaseInstalledAgent):
             self._creations = [c.strip() for c in creations.split(",") if c.strip()]
         else:
             self._creations = list(creations or [])
+        self._host_relay = int(host_relay) if host_relay is not None else None
+        if self._host_relay is not None and not 1 <= self._host_relay <= 65535:
+            raise ValueError("host_relay must be a TCP port (1-65535).")
         self._role = role
         self._reasoning_effort = reasoning_effort
 
@@ -212,6 +216,11 @@ class AsterismAgent(BaseInstalledAgent):
             plugin_flags.append(f"--plugin {shlex.quote(f'{_REMOTE_EXTRA_PLUGINS}/{idx}')}")
 
         launcher = f"{_REMOTE_HEADLESS}/node"
+        if self._host_relay is not None:
+            launcher = (
+                f"ASTERISM_RELAY_PORT={self._host_relay} {launcher} "
+                f"--import {_REMOTE_PLUGIN}/python/asterism_harbor/relay.mjs"
+            )
         cmd = (
             f"{launcher} {shlex.quote(f'{_REMOTE_HEADLESS}/dist/headless.js')} "
             f"run asterism.harbor/trial "

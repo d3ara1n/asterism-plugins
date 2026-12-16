@@ -22,6 +22,8 @@ npm run harbor:prepare
 
 Set `ASTERISM_SOURCE_DIR` to override the sibling `../asterism` checkout. This builds the existing headless package and Harbor plugin, then prepares `dist/harbor/headless.tgz` for evaluation only. Reuse the same file across trials. Rebuild after changing the harness. The archive includes Node 24 and production dependencies built for Linux x86-64 (Debian Bookworm, glibc). Task images need compatible system libraries and tar/gzip, not npm, Node or compilers. Alpine/musl is not supported. `headless_bundle_path` now takes this archive, not a directory.
 
+For local Docker with a host loopback model endpoint, add `--ak host_relay=3425` (replace with your port). This opt-in forwards the same container loopback port to `host.docker.internal` during the agent process. Use only with trusted workloads; the task can access that host service.
+
 ## 2. Verify locally without Docker
 
 You can verify command discovery and strict Harbor `ATIF-v1.8` schema validation on any machine with Node 24 and `uv` (no Docker required):
