@@ -8,8 +8,8 @@
     "lucide-react": "1.64.0"
   },
   "peerDependencies": {
-    "@asterism-app/builtin-api": "*",
-    "@asterism-app/sdk": "*",
+    "@asterism-app/builtin-api": "^4.0.0",
+    "@asterism-app/sdk": "^11.0.0",
     "react": "^19.3.0",
     "react-intl": "^12.1.4",
     "zod": "^4.6.7"
@@ -20,7 +20,7 @@
   "scripts": {
     "build": "asterism-plugin-build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/*.test.ts",
+    "test": "node --import ../../scripts/asterism-ts-loader.mjs --test src/*.test.ts",
     "prepack": "npm run build"
   },
   "asterism": {

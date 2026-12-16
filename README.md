@@ -6,7 +6,7 @@ This workspace contains official companion plugins for Asterism. Clone this repo
 
 ### Against a released Asterism host (standard)
 
-1. Install the target Asterism release compatible with the workspace's pinned `@asterism-app/sdk`, `@asterism-app/builtin-api`, and `@asterism-app/plugin-build` versions. No Asterism source checkout is required.
+1. Install [Asterism v2.2.0-prerelease.10](https://github.com/d3ara1n/asterism/releases/tag/v2.2.0-prerelease.10), or a later release compatible with its plugin APIs. The workspace pins the `@asterism-app/sdk`, `@asterism-app/builtin-api`, and `@asterism-app/plugin-build` versions listed in the release notes. No Asterism source checkout is required.
 2. From this repository, run:
    ```sh
    npm ci
@@ -18,7 +18,7 @@ This workspace contains official companion plugins for Asterism. Clone this repo
 
 ### Against an unreleased sibling `asterism` development checkout
 
-When a plugin relies on SDK or `builtin-api` APIs that have not been published to npm yet (such as unified `defineEntry` or `sessionUsage`), link directly to a sibling `asterism` checkout:
+When a plugin relies on SDK or `builtin-api` APIs that have not been published to npm yet, link directly to a sibling `asterism` checkout:
 
 1. Clone both repositories side by side under the same parent directory:
    ```text
@@ -51,4 +51,4 @@ When a plugin relies on SDK or `builtin-api` APIs that have not been published t
 ## Plugins
 
 - [Apply Patch](plugins/apply-patch/README.md): freeform Directory writes and diff receipts.
-- [Harbor](plugins/harbor/README.md): native headless Harbor evaluation entry (`asterism.harbor/trial`), `BaseInstalledAgent`, ATIF-v1.8 export, paired A/B comparison, and desktop job workbench.
+- [Harbor](plugins/harbor/README.md): native headless Harbor evaluation command (`asterism.harbor/trial`), `BaseInstalledAgent`, ATIF-v1.8 export, paired A/B comparison, and desktop job workbench.
