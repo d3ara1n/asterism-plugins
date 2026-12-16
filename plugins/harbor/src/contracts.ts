@@ -84,7 +84,7 @@ export const messages = ns.messages("en", {
   saved: { id: "status.saved", defaultMessage: "Saved" },
   harborCli: { id: "field.harborCli", defaultMessage: "Harbor CLI" },
   jobsDir: { id: "field.jobsDir", defaultMessage: "Jobs directory" },
-  headlessBundle: { id: "field.headlessBundle", defaultMessage: "Headless bundle path" },
+  headlessBundle: { id: "field.headlessBundle", defaultMessage: "Headless runtime archive (.tgz)" },
   configPath: { id: "field.configPath", defaultMessage: "Host configuration.json path (required)" },
   builtinConfigPath: { id: "field.builtinConfigPath", defaultMessage: "Builtin config.json path (required)" },
   extraPlugins: { id: "field.extraPlugins", defaultMessage: "Extra container plugins (one path per line)" },

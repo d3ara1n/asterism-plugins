@@ -14,15 +14,15 @@ Evaluate the unmodified Asterism harness on [Harbor](https://harborframework.com
 
 If you are developing against an unreleased `asterism` checkout, place `asterism` and `asterism-plugins` as sibling directories (see [Local testing](../../README.md#against-an-unreleased-sibling-asterism-development-checkout)).
 
-From the `asterism-plugins` root, with dependencies installed in both sibling repositories and Docker running:
+From the `asterism-plugins` root, with Docker running:
 
 ```sh
-npm run harbor:prepare
+npm --workspace @asterism-plugins/harbor run prepare:runtime
 ```
 
-Set `ASTERISM_SOURCE_DIR` to override the sibling `../asterism` checkout. This builds the existing headless package and Harbor plugin, then prepares `dist/harbor/headless.tgz` for evaluation only. Reuse the same file across trials. Rebuild after changing the harness. The archive includes Node 24 and production dependencies built for Linux x86-64 (Debian Bookworm, glibc). Task images need compatible system libraries and tar/gzip, not npm, Node or compilers. Alpine/musl is not supported. `headless_bundle_path` now takes this archive, not a directory.
+By default this builds `@asterism-app/headless` from the sibling `../asterism` checkout (override with `ASTERISM_SOURCE_DIR`), builds `@asterism-plugins/harbor`, and writes `dist/harbor/headless.tgz` (override output directory with `HARBOR_RUNTIME_OUT_DIR`). If you already have a packaged portable headless directory and do not need an `asterism` source checkout, set `ASTERISM_HEADLESS_DIR=/path/to/headless` to skip building `../asterism`.
 
-For local Docker with a host loopback model endpoint, add `--ak host_relay=3425` (replace with your port). This opt-in forwards the same container loopback port to `host.docker.internal` during the agent process. Use only with trusted workloads; the task can access that host service.
+Reuse the same `headless.tgz` across trials and rebuild after changing the harness. The archive includes Node 24 and production dependencies built for Linux (Debian Bookworm, glibc, default `--platform linux/amd64`; override with `HARBOR_PLATFORM`, for example `linux/arm64`). Task images need compatible system libraries and `tar`/`gzip`, not npm, Node, or compilers. Alpine/musl is not supported. `headless_bundle_path` takes this archive, not a directory.
 
 ## 2. Verify locally without Docker
 
@@ -118,7 +118,7 @@ Then follow the benchmark's official leaderboard submission repository instructi
 2. Open **Settings → Harbor** and configure:
    - **Harbor CLI**: `harbor` (or an explicit path to your `uv`/venv binary)
    - **Jobs directory**: defaults to `~/.harbor/jobs`
-   - **Headless bundle path**: `/path/to/asterism-plugins/dist/harbor/headless.tgz`
+   - **Headless runtime archive (.tgz)**: `/path/to/asterism-plugins/dist/harbor/headless.tgz`
    - **Host configuration.json path**: required evaluation host configuration
    - **Builtin config.json path**: required versioned Builtin settings file
    - **Extra container plugins**: optional companion plugin directories (one per line)

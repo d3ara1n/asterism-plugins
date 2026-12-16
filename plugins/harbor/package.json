@@ -21,6 +21,7 @@
     "build": "asterism-plugin-build",
     "typecheck": "tsc --noEmit",
     "test": "node --import ../../scripts/asterism-ts-loader.mjs --test src/*.test.ts",
+    "prepare:runtime": "node prepare.mjs",
     "prepack": "npm run build"
   },
   "asterism": {

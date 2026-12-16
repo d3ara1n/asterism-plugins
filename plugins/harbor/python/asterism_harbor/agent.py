@@ -60,7 +60,8 @@ def _configuration_file(option: str, value: str | None) -> Path:
     except ValueError as error:
         raise ValueError(f"Invalid JSON for {option}: {path}") from error
     # Check file identity; the runtime owns schema versions, migrations and role resolution.
-    if not isinstance(document, dict) or not isinstance(document.get("version"), int):
+    version = document.get("version") if isinstance(document, dict) else None
+    if not isinstance(document, dict) or isinstance(version, bool) or not isinstance(version, int):
         raise ValueError(f"Expected a versioned JSON object for {option}: {path}")
     if option == "builtin_config_path":
         if not isinstance(document.get("data"), dict):
@@ -84,16 +85,14 @@ class AsterismAgent(BaseInstalledAgent):
         config_path: str | None = None,
         builtin_config_path: str | None = None,
         extra_plugins: str | list[str] | None = None,
-        host_relay: int | None = None,
         role: str = "general",
         reasoning_effort: str | None = None,
         creations: str | list[str] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
-        self._headless_bundle = Path(
-            headless_bundle_path or os.environ.get("ASTERISM_HEADLESS_BUNDLE", "")
-        ).expanduser()
+        raw_bundle = (headless_bundle_path or os.environ.get("ASTERISM_HEADLESS_BUNDLE", "")).strip()
+        self._headless_bundle = Path(raw_bundle).expanduser() if raw_bundle else None
         default_plugin = Path(__file__).resolve().parents[2]
         self._harbor_plugin = Path(harbor_plugin_path).expanduser() if harbor_plugin_path else default_plugin
         self._config_path = _configuration_file("config_path", config_path)
@@ -106,31 +105,35 @@ class AsterismAgent(BaseInstalledAgent):
             self._creations = [c.strip() for c in creations.split(",") if c.strip()]
         else:
             self._creations = list(creations or [])
-        self._host_relay = int(host_relay) if host_relay is not None else None
-        if self._host_relay is not None and not 1 <= self._host_relay <= 65535:
-            raise ValueError("host_relay must be a TCP port (1-65535).")
         self._role = role
         self._reasoning_effort = reasoning_effort
+
+    def _require_headless_archive(self) -> Path:
+        if self._headless_bundle is None or not self._headless_bundle.is_file():
+            target = str(self._headless_bundle) if self._headless_bundle is not None else "<unset>"
+            raise FileNotFoundError(
+                f"Harbor evaluation archive not found at '{target}'. "
+                "Run `npm --workspace @asterism-plugins/harbor run prepare:runtime` in asterism-plugins "
+                "and pass --ak headless_bundle_path=..."
+            )
+        return self._headless_bundle
 
     @staticmethod
     def name() -> str:
         return "asterism"
 
     def version(self) -> str:
-        with tarfile.open(self._headless_bundle, "r|gz") as archive:
+        archive_path = self._require_headless_archive()
+        with tarfile.open(archive_path, "r|gz") as archive:
             for member in archive:
-                if member.name == "package.json" and member.isfile():
+                if Path(member.name).parts == ("package.json",) and member.isfile():
                     manifest = archive.extractfile(member)
                     assert manifest is not None
-                    return json.load(manifest)["version"]
+                    return str(json.load(manifest)["version"])
         raise ValueError("Missing package.json in Harbor evaluation archive.")
 
     async def install(self, environment: BaseEnvironment) -> None:
-        if not self._headless_bundle.is_file():
-            raise FileNotFoundError(
-                f"Harbor evaluation archive not found at '{self._headless_bundle}'. "
-                "Run `npm run harbor:prepare` in asterism-plugins and pass --ak headless_bundle_path=..."
-            )
+        archive_path = self._require_headless_archive()
         if not (self._harbor_plugin / "dist").is_dir():
             raise FileNotFoundError(
                 f"Built @asterism-plugins/harbor artifact not found at '{self._harbor_plugin}/dist'. "
@@ -147,7 +150,7 @@ class AsterismAgent(BaseInstalledAgent):
             plugin_tar = tmp_dir / "harbor-plugin.tar.gz"
             _pack_directory(self._harbor_plugin, plugin_tar)
 
-            await environment.upload_file(self._headless_bundle, "/tmp/asterism-headless.tar.gz")
+            await environment.upload_file(archive_path, "/tmp/asterism-headless.tar.gz")
             await environment.upload_file(plugin_tar, "/tmp/asterism-harbor-plugin.tar.gz")
 
             extra_cmds = []
@@ -208,11 +211,6 @@ class AsterismAgent(BaseInstalledAgent):
             plugin_flags.append(f"--plugin {shlex.quote(f'{_REMOTE_EXTRA_PLUGINS}/{idx}')}")
 
         launcher = f"{_REMOTE_HEADLESS}/node"
-        if self._host_relay is not None:
-            launcher = (
-                f"ASTERISM_RELAY_PORT={self._host_relay} {launcher} "
-                f"--import {_REMOTE_PLUGIN}/python/asterism_harbor/relay.mjs"
-            )
         cmd = (
             f"{launcher} {shlex.quote(f'{_REMOTE_HEADLESS}/dist/headless.js')} "
             f"run asterism.harbor/trial "

@@ -17,7 +17,7 @@
   "status.saved": "已保存",
   "field.harborCli": "Harbor CLI 命令",
   "field.jobsDir": "Harbor 作业目录",
-  "field.headlessBundle": "无头运行时目录",
+  "field.headlessBundle": "无头运行时压缩包（.tgz）",
   "field.configPath": "主机 configuration.json 路径（必填）",
   "field.builtinConfigPath": "内置插件 config.json 路径（必填）",
   "field.extraPlugins": "容器额外插件（每行一个路径）",

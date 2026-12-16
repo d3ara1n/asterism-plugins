@@ -204,8 +204,10 @@ export default definePlugin({
             "--ak",
             `harbor_plugin_path=${pluginPackageDir}`,
           ];
-          if (config.headlessBundlePath.trim()) {
-            args.push("--ak", `headless_bundle_path=${resolve(config.headlessBundlePath.trim())}`);
+          if (config.headlessBundlePath) {
+            args.push("--ak", `headless_bundle_path=${resolve(config.headlessBundlePath)}`);
+          } else if (!process.env.ASTERISM_HEADLESS_BUNDLE?.trim()) {
+            throw new PluginApiError("invalid_argument", "Set the headless runtime archive (.tgz) path in Harbor settings.");
           }
           if (!config.configPath || !config.builtinConfigPath) {
             throw new PluginApiError("invalid_argument", "Set both host and Builtin configuration paths in Harbor settings.");
