@@ -1,8 +1,7 @@
 """Standard Harbor BaseInstalledAgent running native Asterism headless inside task sandboxes.
 
-Asterism models and providers are configured in Asterism's own configuration.json (created via the desktop UI
-or edited directly). This adapter copies that standard configuration.json into the task sandbox's --data-dir
-and runs Asterism headless without synthesizing a separate provider/model resolver.
+Each evaluation supplies both the host configuration and the versioned asterism.builtin settings.
+The adapter stages both files unchanged in the isolated data directory before starting headless.
 
 Usage with Harbor CLI (Docker, Modal, Daytona, E2B):
     PYTHONPATH=/path/to/plugins/harbor/python harbor run \\
@@ -11,6 +10,7 @@ Usage with Harbor CLI (Docker, Modal, Daytona, E2B):
       -m openai/gpt-5 \\
       --ak headless_bundle_path=/path/to/asterism-plugins/dist/harbor/headless.tgz \\
       --ak config_path=/path/to/configuration.json \\
+      --ak builtin_config_path=/path/to/builtin.json \\
       -e modal -k 5 --upload --public
 """
 
@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -35,6 +34,7 @@ _REMOTE_HEADLESS = f"{_REMOTE_ROOT}/headless"
 _REMOTE_PLUGIN = f"{_REMOTE_ROOT}/plugins/harbor"
 _REMOTE_EXTRA_PLUGINS = f"{_REMOTE_ROOT}/plugins/extra"
 _REMOTE_DATA_DIR = "/tmp/asterism-trial"
+_REMOTE_BUILTIN_DIR = f"{_REMOTE_DATA_DIR}/extensions/asterism.builtin/.asterism"
 _REMOTE_LOGS_DIR = "/logs/agent"
 
 
@@ -49,35 +49,25 @@ def _pack_directory(source: Path, dest_tar: Path) -> None:
         tar.add(source, arcname=".", filter=_filter)
 
 
-def _default_app_data_dir() -> Path:
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support"
-    if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        return Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    return Path(xdg) if xdg else Path.home() / ".config"
-
-
-def resolve_asterism_config_path(config_path: str | None = None) -> Path:
-    """Locate the standard Asterism configuration.json to copy into task sandboxes."""
-    explicit = config_path or os.environ.get("ASTERISM_CONFIG_PATH")
-    if explicit:
-        candidate = Path(explicit).expanduser().resolve()
-        if not candidate.is_file():
-            raise FileNotFoundError(f"Asterism configuration file not found at '{candidate}'.")
-        return candidate
-
-    app_data = _default_app_data_dir()
-    for folder in ("dev.dearain.asterism", "dev.dearain.asterism.dev"):
-        candidate = app_data / folder / "configuration.json"
-        if candidate.is_file():
-            return candidate
-
-    raise FileNotFoundError(
-        "No Asterism configuration.json found. Configure providers and models in Asterism first, "
-        "or pass --ak config_path=/path/to/configuration.json (or set ASTERISM_CONFIG_PATH)."
-    )
+def _configuration_file(option: str, value: str | None) -> Path:
+    if not value or not value.strip():
+        raise ValueError(f"Missing required --ak {option}=<file>.")
+    path = Path(value).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{option} file not found: {path}")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"Invalid JSON for {option}: {path}") from error
+    # Check file identity; the runtime owns schema versions, migrations and role resolution.
+    if not isinstance(document, dict) or not isinstance(document.get("version"), int):
+        raise ValueError(f"Expected a versioned JSON object for {option}: {path}")
+    if option == "builtin_config_path":
+        if not isinstance(document.get("data"), dict):
+            raise ValueError(f"Expected versioned asterism.builtin settings with a data object: {path}")
+    elif not all(isinstance(document.get(key), list) for key in ("languageModelProviders", "languageModels")):
+        raise ValueError(f"Expected Asterism host configuration.json: {path}")
+    return path
 
 
 class AsterismAgent(BaseInstalledAgent):
@@ -92,6 +82,7 @@ class AsterismAgent(BaseInstalledAgent):
         headless_bundle_path: str | None = None,
         harbor_plugin_path: str | None = None,
         config_path: str | None = None,
+        builtin_config_path: str | None = None,
         extra_plugins: str | list[str] | None = None,
         host_relay: int | None = None,
         role: str = "general",
@@ -105,7 +96,8 @@ class AsterismAgent(BaseInstalledAgent):
         ).expanduser()
         default_plugin = Path(__file__).resolve().parents[2]
         self._harbor_plugin = Path(harbor_plugin_path).expanduser() if harbor_plugin_path else default_plugin
-        self._config_path = config_path
+        self._config_path = _configuration_file("config_path", config_path)
+        self._builtin_config_path = _configuration_file("builtin_config_path", builtin_config_path)
         if isinstance(extra_plugins, str):
             self._extra_plugins = [Path(p.strip()).expanduser() for p in extra_plugins.split(",") if p.strip()]
         else:
@@ -182,7 +174,6 @@ class AsterismAgent(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        source_config = resolve_asterism_config_path(self._config_path)
         cwd_res = await self.exec_as_agent(environment, command="pwd")
         task_cwd = (cwd_res.stdout or "/app").strip().splitlines()[-1].strip() or "/app"
 
@@ -206,9 +197,10 @@ class AsterismAgent(BaseInstalledAgent):
 
             await self.exec_as_agent(
                 environment,
-                command=f"rm -rf {_REMOTE_DATA_DIR} && mkdir -p {_REMOTE_DATA_DIR} {_REMOTE_LOGS_DIR}",
+                command=f"rm -rf {_REMOTE_DATA_DIR} && mkdir -p {_REMOTE_BUILTIN_DIR} {_REMOTE_LOGS_DIR}",
             )
-            await environment.upload_file(source_config, f"{_REMOTE_DATA_DIR}/configuration.json")
+            await environment.upload_file(self._config_path, f"{_REMOTE_DATA_DIR}/configuration.json")
+            await environment.upload_file(self._builtin_config_path, f"{_REMOTE_BUILTIN_DIR}/config.json")
             await environment.upload_file(in_file, f"{_REMOTE_DATA_DIR}/input.json")
 
         plugin_flags = [f"--plugin {shlex.quote(_REMOTE_PLUGIN)}"]

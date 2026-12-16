@@ -5,7 +5,7 @@ Evaluate the unmodified Asterism harness on [Harbor](https://harborframework.com
 ## Architecture
 
 - **Evaluate Asterism as shipped**: each trial runs Asterism's native headless runtime (`dist/headless.js`) inside the Harbor task sandbox via `BaseInstalledAgent`, using an isolated `--data-dir` and `--no-user-skills` inside the container. The Agent starts with a native `Directory` resource rooted at the task working directory and keeps full native capabilities (`resource_create`, `Terminal`, `SubagentPool`, `Note`, `Todo`, child `Agent`s, skills, `update_steps`).
-- **Standard Asterism model configuration**: `AsterismAgent` does not maintain a separate provider/model resolver or synthesize custom config schemas. Configure your providers and models in Asterism (through the desktop UI or by editing `configuration.json`), and `AsterismAgent` copies that standard `configuration.json` into each task container's `--data-dir`.
+- **Explicit evaluation profile**: each trial uses the supplied host and Builtin configurations. Asterism resolves models, role inheritance, and thinking defaults.
 - **Non-interactive host boundary**: headless mode registers no user interaction provider by default, omitting only `requiresInteraction` tools (`ask_user`) while leaving every other capability intact.
 - **Dedicated Headless Command + Entry reuse**: the plugin registers `asterism.harbor/trial` via `defineHeadlessCommand` / `implementHeadlessCommand`, reuses `ConversationEntry` for session assembly, exports `ATIF-v1.8` directly from native Asterism execution records, and is mounted in containers via `--plugin`.
 - **Standard Harbor workflow**: `python/asterism_harbor/agent.py` implements Harbor's `BaseInstalledAgent` (`SUPPORTS_ATIF = True`) and works with local Docker as well as cloud sandboxes (`modal`, `daytona`, `e2b`).
@@ -52,7 +52,14 @@ Install the Harbor CLI (for example `uv tool install harbor==0.28.0`). Choose `-
 
 ### Model configuration
 
-Configure the target provider and model in Asterism first (via desktop **Settings → Models**, or in a standalone `configuration.json`). By default `AsterismAgent` locates your local Asterism `configuration.json`; pass `--ak config_path=/path/to/configuration.json` (or set `ASTERISM_CONFIG_PATH`) to select an explicit configuration file. Pass `-m <providerId>/<modelId>` matching a configured model in that file.
+Prepare two fixed files outside the plugin directory. Pass both paths explicitly on the machine running Harbor; the adapter does not search desktop data or read `ASTERISM_CONFIG_PATH`. Keep the files unchanged for the duration of the job. Both files are copied into each sandbox, so use evaluation-only credentials and settings.
+
+| Required agent argument | File to supply | Destination under the trial data directory |
+| --- | --- | --- |
+| `config_path` | Asterism host configuration with the provider and model catalog | `configuration.json` |
+| `builtin_config_path` | Full versioned Builtin settings file (`version` and `data`), not just `paradigm` | `extensions/asterism.builtin/.asterism/config.json` |
+
+Use `-m <providerId>/<modelId>` for the main agent. To share a model across roles, set the Builtin `default` role's model and leave other role models unset. Each role keeps its own thinking defaults.
 
 ### Quick connectivity check (`hello-world`)
 
@@ -63,6 +70,8 @@ harbor run \
   -a asterism_harbor.agent:AsterismAgent \
   -m openai/gpt-5 \
   --ak headless_bundle_path=/path/to/asterism-plugins/dist/harbor/headless.tgz \
+  --ak config_path=/path/to/configuration.json \
+  --ak builtin_config_path=/path/to/builtin.json \
   --ak harbor_plugin_path=/path/to/asterism-plugins/plugins/harbor \
   -e docker \
   -k 1
@@ -79,6 +88,8 @@ harbor run \
   --ak reasoning_effort=high \
   --ak role=general \
   --ak headless_bundle_path=/path/to/asterism-plugins/dist/harbor/headless.tgz \
+  --ak config_path=/path/to/configuration.json \
+  --ak builtin_config_path=/path/to/builtin.json \
   --ak harbor_plugin_path=/path/to/asterism-plugins/plugins/harbor \
   -e modal \
   -k 5 \
@@ -88,7 +99,6 @@ harbor run \
 
 Optional `--ak` harness experiment flags:
 
-- `config_path=/path/to/configuration.json`: explicit Asterism `configuration.json` to copy into each sandbox (defaults to the local Asterism desktop configuration).
 - `role=<agent-id>`: select a built-in or configured Agent role (defaults to `general`).
 - `reasoning_effort=off|minimal|low|medium|high|xhigh|max`: override thinking level.
 - `creations=<id1>,<id2>`: pre-attach additional initial resources (for example `asterism.builtin/terminal.create,asterism.builtin/subagent-pool.create`) to compare against default on-demand creation.
@@ -109,7 +119,8 @@ Then follow the benchmark's official leaderboard submission repository instructi
    - **Harbor CLI**: `harbor` (or an explicit path to your `uv`/venv binary)
    - **Jobs directory**: defaults to `~/.harbor/jobs`
    - **Headless bundle path**: `/path/to/asterism-plugins/dist/harbor/headless.tgz`
-   - **Asterism configuration.json path**: optional explicit path (defaults to your local Asterism configuration)
+   - **Host configuration.json path**: required evaluation host configuration
+   - **Builtin config.json path**: required versioned Builtin settings file
    - **Extra container plugins**: optional companion plugin directories (one per line)
 3. Open the **Harbor** main view to:
    - **Jobs**: browse Harbor job directories, inspect per-trial rewards/tokens/costs/ATIF status, review the **Submission Readiness Audit**, and run `harbor upload` (public or private).

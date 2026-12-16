@@ -10,8 +10,9 @@ export const harborSettingsSchema = z.strictObject({
   jobsDir: z.string().trim().default(""),
   /** Path to the prepared Harbor evaluation archive used by BaseInstalledAgent. */
   headlessBundlePath: z.string().trim().default(""),
-  /** Optional path to an Asterism configuration.json copied into containers; empty resolves the local Asterism configuration. */
+  /** Explicit evaluation files, required when starting a job. */
   configPath: z.string().trim().default(""),
+  builtinConfigPath: z.string().trim().default(""),
   /** Optional extra plugin directories loaded into task containers (for example apply-patch). */
   extraPlugins: z.array(z.string().trim().min(1)).default([]),
 });
@@ -22,6 +23,7 @@ export const HarborSettings = ns.config(harborSettingsSchema, {
   jobsDir: "",
   headlessBundlePath: "",
   configPath: "",
+  builtinConfigPath: "",
   extraPlugins: [],
 });
 
@@ -69,7 +71,7 @@ export const messages = ns.messages("en", {
   trialTitle: { id: "entry.trial.title", defaultMessage: "Harbor trial" },
   viewTitle: { id: "view.title", defaultMessage: "Harbor" },
   settingsTitle: { id: "settings.title", defaultMessage: "Harbor" },
-  settingsSummary: { id: "settings.summary", defaultMessage: "Configure Harbor CLI, jobs directory, and portable headless bundle." },
+  settingsSummary: { id: "settings.summary", defaultMessage: "Configure Harbor CLI, job storage, runtime archive, and evaluation settings." },
   tabJobs: { id: "tab.jobs", defaultMessage: "Jobs" },
   tabLaunch: { id: "tab.launch", defaultMessage: "New Job" },
   tabCompare: { id: "tab.compare", defaultMessage: "Compare" },
@@ -83,7 +85,8 @@ export const messages = ns.messages("en", {
   harborCli: { id: "field.harborCli", defaultMessage: "Harbor CLI" },
   jobsDir: { id: "field.jobsDir", defaultMessage: "Jobs directory" },
   headlessBundle: { id: "field.headlessBundle", defaultMessage: "Headless bundle path" },
-  configPath: { id: "field.configPath", defaultMessage: "Asterism configuration.json path" },
+  configPath: { id: "field.configPath", defaultMessage: "Host configuration.json path (required)" },
+  builtinConfigPath: { id: "field.builtinConfigPath", defaultMessage: "Builtin config.json path (required)" },
   extraPlugins: { id: "field.extraPlugins", defaultMessage: "Extra container plugins (one path per line)" },
   dataset: { id: "field.dataset", defaultMessage: "Dataset or task" },
   environment: { id: "field.environment", defaultMessage: "Sandbox environment" },

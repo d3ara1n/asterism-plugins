@@ -397,6 +397,7 @@ function HarborSettingsPage() {
   const [jobsDir, setJobsDir] = useState(config.value.jobsDir);
   const [headlessBundlePath, setHeadlessBundlePath] = useState(config.value.headlessBundlePath);
   const [configPath, setConfigPath] = useState(config.value.configPath);
+  const [builtinConfigPath, setBuiltinConfigPath] = useState(config.value.builtinConfigPath);
   const [extraPlugins, setExtraPlugins] = useState(config.value.extraPlugins.join("\n"));
   const [saved, setSaved] = useState(false);
 
@@ -405,6 +406,7 @@ function HarborSettingsPage() {
     setJobsDir(config.value.jobsDir);
     setHeadlessBundlePath(config.value.headlessBundlePath);
     setConfigPath(config.value.configPath);
+    setBuiltinConfigPath(config.value.builtinConfigPath);
     setExtraPlugins(config.value.extraPlugins.join("\n"));
   }, [config.value]);
 
@@ -415,6 +417,7 @@ function HarborSettingsPage() {
       jobsDir: jobsDir.trim(),
       headlessBundlePath: headlessBundlePath.trim(),
       configPath: configPath.trim(),
+      builtinConfigPath: builtinConfigPath.trim(),
       extraPlugins: extraPlugins.split(/\r?\n/u).map(s => s.trim()).filter(Boolean),
     });
     setSaved(true);
@@ -437,7 +440,11 @@ function HarborSettingsPage() {
         </label>
         <label className={styles.field}>
           <span className={styles.label}>{i18n.text(messages.configPath)}</span>
-          <input className={styles.input} value={configPath} onChange={e => setConfigPath(e.target.value)} placeholder="Defaults to local Asterism configuration.json" />
+          <input className={styles.input} value={configPath} onChange={e => setConfigPath(e.target.value)} placeholder="/path/to/configuration.json" />
+        </label>
+        <label className={styles.field}>
+          <span className={styles.label}>{i18n.text(messages.builtinConfigPath)}</span>
+          <input className={styles.input} value={builtinConfigPath} onChange={e => setBuiltinConfigPath(e.target.value)} placeholder="/path/to/builtin.json" />
         </label>
         <label className={styles.field}>
           <span className={styles.label}>{i18n.text(messages.extraPlugins)}</span>

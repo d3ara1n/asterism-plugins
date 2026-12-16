@@ -207,9 +207,10 @@ export default definePlugin({
           if (config.headlessBundlePath.trim()) {
             args.push("--ak", `headless_bundle_path=${resolve(config.headlessBundlePath.trim())}`);
           }
-          if (config.configPath.trim()) {
-            args.push("--ak", `config_path=${resolve(config.configPath.trim())}`);
+          if (!config.configPath || !config.builtinConfigPath) {
+            throw new PluginApiError("invalid_argument", "Set both host and Builtin configuration paths in Harbor settings.");
           }
+          args.push("--ak", `config_path=${resolve(config.configPath)}`, "--ak", `builtin_config_path=${resolve(config.builtinConfigPath)}`);
           if (input.thinking) args.push("--ak", `reasoning_effort=${input.thinking}`);
           if (input.creations.length) args.push("--ak", `creations=${input.creations.join(",")}`);
           if (config.extraPlugins.length) args.push("--ak", `extra_plugins=${config.extraPlugins.join(",")}`);
