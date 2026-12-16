@@ -433,7 +433,7 @@ function HarborSettingsPage() {
         </label>
         <label className={styles.field}>
           <span className={styles.label}>{i18n.text(messages.headlessBundle)}</span>
-          <input className={styles.input} value={headlessBundlePath} onChange={e => setHeadlessBundlePath(e.target.value)} placeholder="/path/to/asterism/dist/headless" />
+          <input className={styles.input} value={headlessBundlePath} onChange={e => setHeadlessBundlePath(e.target.value)} placeholder="/path/to/asterism-plugins/dist/harbor/headless.tgz" />
         </label>
         <label className={styles.field}>
           <span className={styles.label}>{i18n.text(messages.configPath)}</span>

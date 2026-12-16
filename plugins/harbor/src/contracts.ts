@@ -8,7 +8,7 @@ export const harborSettingsSchema = z.strictObject({
   harborCommand: z.string().trim().min(1).default("harbor"),
   /** Directory where Harbor stores job folders. Empty resolves to ~/.harbor/jobs. */
   jobsDir: z.string().trim().default(""),
-  /** Path to the packaged portable @asterism-app/headless bundle used by BaseInstalledAgent. */
+  /** Path to the prepared Harbor evaluation archive used by BaseInstalledAgent. */
   headlessBundlePath: z.string().trim().default(""),
   /** Optional path to an Asterism configuration.json copied into containers; empty resolves the local Asterism configuration. */
   configPath: z.string().trim().default(""),

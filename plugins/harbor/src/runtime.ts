@@ -187,7 +187,7 @@ export default definePlugin({
             "run",
             input.targetKind === "dataset" ? "-d" : "-t",
             input.target,
-            "--agent-import-path",
+            "-a",
             "asterism_harbor.agent:AsterismAgent",
             "-m",
             input.model,

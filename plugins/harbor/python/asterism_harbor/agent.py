@@ -7,9 +7,9 @@ and runs Asterism headless without synthesizing a separate provider/model resolv
 Usage with Harbor CLI (Docker, Modal, Daytona, E2B):
     PYTHONPATH=/path/to/plugins/harbor/python harbor run \\
       -d terminal-bench/terminal-bench-2-1 \\
-      --agent-import-path asterism_harbor.agent:AsterismAgent \\
+      -a asterism_harbor.agent:AsterismAgent \\
       -m openai/gpt-5 \\
-      --ak headless_bundle_path=/path/to/asterism/dist/headless \\
+      --ak headless_bundle_path=/path/to/asterism-plugins/dist/harbor/headless.tgz \\
       --ak config_path=/path/to/configuration.json \\
       -e modal -k 5 --upload --public
 """
@@ -121,19 +121,19 @@ class AsterismAgent(BaseInstalledAgent):
         return "asterism"
 
     def version(self) -> str:
-        pkg_file = self._headless_bundle / "package.json"
-        if pkg_file.is_file():
-            try:
-                return str(json.loads(pkg_file.read_text(encoding="utf-8")).get("version", "0.1.0"))
-            except Exception:
-                pass
-        return "0.1.0"
+        with tarfile.open(self._headless_bundle, "r|gz") as archive:
+            for member in archive:
+                if member.name == "package.json" and member.isfile():
+                    manifest = archive.extractfile(member)
+                    assert manifest is not None
+                    return json.load(manifest)["version"]
+        raise ValueError("Missing package.json in Harbor evaluation archive.")
 
     async def install(self, environment: BaseEnvironment) -> None:
-        if not self._headless_bundle.is_dir():
+        if not self._headless_bundle.is_file():
             raise FileNotFoundError(
-                f"Portable @asterism-app/headless bundle not found at '{self._headless_bundle}'. "
-                "Run `npm run package:headless` in the asterism repository and pass --ak headless_bundle_path=..."
+                f"Harbor evaluation archive not found at '{self._headless_bundle}'. "
+                "Run `npm run harbor:prepare` in asterism-plugins and pass --ak headless_bundle_path=..."
             )
         if not (self._harbor_plugin / "dist").is_dir():
             raise FileNotFoundError(
@@ -141,28 +141,17 @@ class AsterismAgent(BaseInstalledAgent):
                 "Run `npm run build` in asterism-plugins first."
             )
 
-        # Ensure Node.js >= 22 is available inside the container.
         await self.exec_as_root(
             environment,
-            command=(
-                "set -e; "
-                "if ! command -v node >/dev/null 2>&1 || [ \"$(node -p 'parseInt(process.versions.node, 10)')\" -lt 22 ]; then "
-                "  export DEBIAN_FRONTEND=noninteractive; "
-                "  command -v curl >/dev/null 2>&1 || (apt-get update && apt-get install -y curl ca-certificates); "
-                "  curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs; "
-                "fi; "
-                f"mkdir -p {_REMOTE_HEADLESS} {_REMOTE_PLUGIN} {_REMOTE_EXTRA_PLUGINS} {_REMOTE_LOGS_DIR}"
-            ),
+            command=f"mkdir -p {_REMOTE_HEADLESS} {_REMOTE_PLUGIN} {_REMOTE_EXTRA_PLUGINS} {_REMOTE_LOGS_DIR}",
         )
 
         with tempfile.TemporaryDirectory(prefix="asterism-harbor-stage-") as tmp:
             tmp_dir = Path(tmp)
-            bundle_tar = tmp_dir / "headless.tar.gz"
             plugin_tar = tmp_dir / "harbor-plugin.tar.gz"
-            _pack_directory(self._headless_bundle, bundle_tar)
             _pack_directory(self._harbor_plugin, plugin_tar)
 
-            await environment.upload_file(bundle_tar, "/tmp/asterism-headless.tar.gz")
+            await environment.upload_file(self._headless_bundle, "/tmp/asterism-headless.tar.gz")
             await environment.upload_file(plugin_tar, "/tmp/asterism-harbor-plugin.tar.gz")
 
             extra_cmds = []
@@ -180,7 +169,6 @@ class AsterismAgent(BaseInstalledAgent):
             f"tar -xzf /tmp/asterism-harbor-plugin.tar.gz -C {_REMOTE_PLUGIN}",
             "rm -f /tmp/asterism-harbor-plugin.tar.gz",
             *extra_cmds,
-            f"cd {_REMOTE_HEADLESS} && npm install --omit=dev --no-audit --no-fund",
         ])
         await self.exec_as_root(environment, command=f"set -e; {setup_script}")
 
@@ -223,8 +211,9 @@ class AsterismAgent(BaseInstalledAgent):
         for idx in range(len(self._extra_plugins)):
             plugin_flags.append(f"--plugin {shlex.quote(f'{_REMOTE_EXTRA_PLUGINS}/{idx}')}")
 
+        launcher = f"{_REMOTE_HEADLESS}/node"
         cmd = (
-            f"node {shlex.quote(f'{_REMOTE_HEADLESS}/dist/headless.js')} "
+            f"{launcher} {shlex.quote(f'{_REMOTE_HEADLESS}/dist/headless.js')} "
             f"run asterism.harbor/trial "
             f"--data-dir {shlex.quote(_REMOTE_DATA_DIR)} "
             f"--no-user-skills "

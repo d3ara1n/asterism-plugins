@@ -14,23 +14,17 @@ Evaluate the unmodified Asterism harness on [Harbor](https://harborframework.com
 
 If you are developing against an unreleased `asterism` checkout, place `asterism` and `asterism-plugins` as sibling directories (see [Local testing](../../README.md#against-an-unreleased-sibling-asterism-development-checkout)).
 
-1. Build the standalone pure-Node headless package in `asterism`:
-   ```sh
-   cd /path/to/asterism
-   npm run package:headless
-   ```
-   This writes `@asterism-app/headless` (no Electron, Chromium, or React) to `/path/to/asterism/dist/headless`.
-2. Build `@asterism-plugins/harbor` in `asterism-plugins`:
-   ```sh
-   cd /path/to/asterism-plugins
-   npm run typecheck
-   npm test
-   npm run build
-   ```
+From the `asterism-plugins` root, with dependencies installed in both sibling repositories and Docker running:
+
+```sh
+npm run harbor:prepare
+```
+
+Set `ASTERISM_SOURCE_DIR` to override the sibling `../asterism` checkout. This builds the existing headless package and Harbor plugin, then prepares `dist/harbor/headless.tgz` for evaluation only. Reuse the same file across trials. Rebuild after changing the harness. The archive includes Node 24 and production dependencies built for Linux x86-64 (Debian Bookworm, glibc). Task images need compatible system libraries and tar/gzip, not npm, Node or compilers. Alpine/musl is not supported. `headless_bundle_path` now takes this archive, not a directory.
 
 ## 2. Verify locally without Docker
 
-You can verify entry discovery, end-to-end headless execution, and strict Harbor `ATIF-v1.8` schema validation on any machine with Node 22+ and `uv` (no Docker required):
+You can verify command discovery and strict Harbor `ATIF-v1.8` schema validation on any machine with Node 24 and `uv` (no Docker required):
 
 ```sh
 # 1. Confirm headless discovers asterism.harbor/trial directly via --plugin
@@ -52,7 +46,7 @@ print(t.schema_version, len(t.steps), t.final_metrics)
 
 ## 3. Run Harbor evaluations (Docker or cloud sandboxes)
 
-Install the Harbor CLI (for example `uv tool install harbor`). Choose `-e docker` on a machine with Docker, or a cloud sandbox (`-e modal`, `-e daytona`, `-e e2b`) on machines without local Docker.
+Install the Harbor CLI (for example `uv tool install harbor==0.28.0`). Choose `-e docker` on a machine with Docker, or a cloud sandbox (`-e modal`, `-e daytona`, `-e e2b`) on machines without local Docker.
 
 ### Model configuration
 
@@ -64,9 +58,9 @@ Configure the target provider and model in Asterism first (via desktop **Setting
 PYTHONPATH=/path/to/asterism-plugins/plugins/harbor/python \
 harbor run \
   -t hello-world/hello-world \
-  --agent-import-path asterism_harbor.agent:AsterismAgent \
+  -a asterism_harbor.agent:AsterismAgent \
   -m openai/gpt-5 \
-  --ak headless_bundle_path=/path/to/asterism/dist/headless \
+  --ak headless_bundle_path=/path/to/asterism-plugins/dist/harbor/headless.tgz \
   --ak harbor_plugin_path=/path/to/asterism-plugins/plugins/harbor \
   -e docker \
   -k 1
@@ -78,11 +72,11 @@ harbor run \
 PYTHONPATH=/path/to/asterism-plugins/plugins/harbor/python \
 harbor run \
   -d terminal-bench/terminal-bench-2-1 \
-  --agent-import-path asterism_harbor.agent:AsterismAgent \
+  -a asterism_harbor.agent:AsterismAgent \
   -m openai/gpt-5 \
   --ak reasoning_effort=high \
   --ak role=general \
-  --ak headless_bundle_path=/path/to/asterism/dist/headless \
+  --ak headless_bundle_path=/path/to/asterism-plugins/dist/harbor/headless.tgz \
   --ak harbor_plugin_path=/path/to/asterism-plugins/plugins/harbor \
   -e modal \
   -k 5 \
@@ -112,7 +106,7 @@ Then follow the benchmark's official leaderboard submission repository instructi
 2. Open **Settings → Harbor** and configure:
    - **Harbor CLI**: `harbor` (or an explicit path to your `uv`/venv binary)
    - **Jobs directory**: defaults to `~/.harbor/jobs`
-   - **Headless bundle path**: `/path/to/asterism/dist/headless`
+   - **Headless bundle path**: `/path/to/asterism-plugins/dist/harbor/headless.tgz`
    - **Asterism configuration.json path**: optional explicit path (defaults to your local Asterism configuration)
    - **Extra container plugins**: optional companion plugin directories (one per line)
 3. Open the **Harbor** main view to:
