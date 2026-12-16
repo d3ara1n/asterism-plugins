@@ -211,6 +211,8 @@ class AsterismAgent(BaseInstalledAgent):
             plugin_flags.append(f"--plugin {shlex.quote(f'{_REMOTE_EXTRA_PLUGINS}/{idx}')}")
 
         launcher = f"{_REMOTE_HEADLESS}/node"
+        stdout_log = shlex.quote(f"{_REMOTE_LOGS_DIR}/headless-stdout.json")
+        stderr_log = shlex.quote(f"{_REMOTE_LOGS_DIR}/headless-stderr.log")
         cmd = (
             f"{launcher} {shlex.quote(f'{_REMOTE_HEADLESS}/dist/headless.js')} "
             f"run asterism.harbor/trial "
@@ -218,12 +220,17 @@ class AsterismAgent(BaseInstalledAgent):
             f"--no-user-skills "
             f"{' '.join(plugin_flags)} "
             f"--input-file {shlex.quote(f'{_REMOTE_DATA_DIR}/input.json')} "
-            f"> {shlex.quote(f'{_REMOTE_LOGS_DIR}/headless-stdout.json')} "
-            f"2> {shlex.quote(f'{_REMOTE_LOGS_DIR}/headless-stderr.log')}"
+            f"> {stdout_log} "
+            f"2> {stderr_log}; "
+            f"rc=$?; "
+            f'if [ "$rc" -ne 0 ]; then tail -c 4096 {stderr_log} >&2 2>/dev/null || true; fi; '
+            f'exit "$rc"'
         )
         result = await self.exec_as_agent(environment, command=cmd)
         if result.return_code != 0:
-            raise RuntimeError(f"Asterism headless trial exited with status {result.return_code}.")
+            detail = (result.stderr or "").strip()
+            suffix = f"\n{detail}" if detail else ""
+            raise RuntimeError(f"Asterism headless trial exited with status {result.return_code}.{suffix}")
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         trajectory_file = self.logs_dir / "trajectory.json"

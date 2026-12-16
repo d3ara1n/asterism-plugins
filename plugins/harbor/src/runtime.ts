@@ -13,6 +13,7 @@ import {
 import { buildAtifTrajectory } from "./atif.ts";
 import { compareHarborJobs, listHarborJobs, readHarborJob } from "./jobs.ts";
 import { detectHarborCli, HarborCliRunner } from "./runner.ts";
+import { formatTrialFailure } from "./trial-outcome.ts";
 
 function writeJsonAtomic(filePath: string, value: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -96,17 +97,17 @@ export default definePlugin({
           const records = snapshot.records.all({ scope: "timeline" });
           const startIndex = outcome.inputId ? records.findIndex(record => record.id === outcome.inputId) + 1 : 0;
           const endIndex = outcome.position ? records.findIndex(record => record.id === outcome.position) : records.length - 1;
+          const turnRecords = endIndex >= startIndex ? records.slice(Math.max(0, startIndex), endIndex + 1) : [];
           const texts: string[] = [];
-          if (endIndex >= startIndex) {
-            for (const record of records.slice(Math.max(0, startIndex), endIndex + 1)) {
-              if (record.source?.resource?.id !== agentId) continue;
-              const decoded = decodeExecution(record);
-              if (decoded?.status === "known" && decoded.data.block.kind === "text" && !decoded.data.block.phantom) {
-                texts.push(decoded.data.block.text);
-              }
+          for (const record of turnRecords) {
+            if (record.source?.resource?.id !== agentId) continue;
+            const decoded = decodeExecution(record);
+            if (decoded?.status === "known" && decoded.data.block.kind === "text" && !decoded.data.block.phantom) {
+              texts.push(decoded.data.block.text);
             }
           }
           const finalText = texts.length ? texts.join("\n\n") : null;
+          const failureMessage = formatTrialFailure(outcome.reason, turnRecords, agentId);
           const resourcesCreated = snapshot.resources.all()
             .filter(item => !initialResourceIds.has(item.ref.id))
             .map(item => item.ref.kind);
@@ -134,11 +135,20 @@ export default definePlugin({
               sessionId,
               agentId,
               reason: outcome.reason,
+              ...(failureMessage ? { error: failureMessage } : {}),
               steps: trajectory.steps.length,
               resourcesCreated,
               usage: { ...usage, models: [...usage.models] },
               trajectoryPath,
             });
+          }
+
+          if (failureMessage) {
+            throw new PluginApiError(
+              "unavailable",
+              failureMessage,
+              outcome.reason === "cancelled" ? "trial_cancelled" : "trial_failed",
+            );
           }
 
           return {

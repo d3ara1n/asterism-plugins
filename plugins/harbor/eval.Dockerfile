@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 # Build once per evaluation on the host. Only the archive enters task images.
-FROM node:24.20.0-bookworm AS build
+# Keep Node 24 on Debian 11 (Bullseye, glibc 2.31) so both the Node binary (Node 26 requires
+# glibc >= 2.34) and compiled native addons (such as node-pty's pty.node, which links against
+# GLIBC_2.34 on Bookworm) run inside older glibc task images such as Debian 11 containers.
+FROM node:24.20.0-bullseye AS build
 WORKDIR /runtime
 COPY package.json ./
 RUN --mount=type=cache,target=/root/.npm npm_config_nodedir=/usr/local npm install --omit=dev --no-audit --no-fund

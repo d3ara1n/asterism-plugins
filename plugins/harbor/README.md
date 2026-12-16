@@ -22,7 +22,7 @@ npm --workspace @asterism-plugins/harbor run prepare:runtime
 
 By default this builds `@asterism-app/headless` from the sibling `../asterism` checkout (override with `ASTERISM_SOURCE_DIR`), builds `@asterism-plugins/harbor`, and writes `dist/harbor/headless.tgz` (override output directory with `HARBOR_RUNTIME_OUT_DIR`). If you already have a packaged portable headless directory and do not need an `asterism` source checkout, set `ASTERISM_HEADLESS_DIR=/path/to/headless` to skip building `../asterism`.
 
-Reuse the same `headless.tgz` across trials and rebuild after changing the harness. The archive includes Node 24 and production dependencies built for Linux (Debian Bookworm, glibc, default `--platform linux/amd64`; override with `HARBOR_PLATFORM`, for example `linux/arm64`). Task images need compatible system libraries and `tar`/`gzip`, not npm, Node, or compilers. Alpine/musl is not supported. `headless_bundle_path` takes this archive, not a directory.
+Reuse the same `headless.tgz` across trials and rebuild after changing the harness. The archive includes Node 24 and production dependencies built for Linux (Debian Bullseye, `glibc >= 2.31`, default `--platform linux/amd64`; override with `HARBOR_PLATFORM`, for example `linux/arm64`). Task images need compatible system libraries and `tar`/`gzip`, not npm, Node, or compilers. Alpine/musl is not supported. `headless_bundle_path` takes this archive, not a directory.
 
 ## 2. Verify locally without Docker
 
