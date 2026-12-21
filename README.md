@@ -6,7 +6,7 @@ This workspace contains official companion plugins for Asterism. Clone this repo
 
 ### Against a released Asterism host (standard)
 
-1. Install [Asterism v2.2.0-prerelease.11](https://github.com/d3ara1n/asterism/releases/tag/v2.2.0-prerelease.11), or a later release compatible with its plugin APIs. The workspace pins the `@asterism-app/sdk`, `@asterism-app/builtin-api`, and `@asterism-app/plugin-build` versions listed in the release notes. No Asterism source checkout is required.
+1. Install [Asterism v3.0.0-prerelease.1](https://github.com/d3ara1n/asterism/releases/tag/v3.0.0-prerelease.1), or a later release compatible with its plugin APIs. The workspace pins the `@asterism-app/sdk`, `@asterism-app/builtin-api`, and `@asterism-app/plugin-build` versions listed in the release notes. No Asterism source checkout is required.
 2. From this repository, run:
    ```sh
    npm ci
