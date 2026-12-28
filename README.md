@@ -1,6 +1,16 @@
 # Asterism Plugins
 
-This workspace contains official companion plugins for Asterism. Clone this repository, build locally, and load the plugin manually in Asterism (or pass `--plugin` to the Asterism headless CLI).
+This workspace contains official companion plugins for Asterism. Use the npm package name in Asterism's plugin manager for a published plugin. For development or an unpublished plugin, build and load the directory locally (or pass `--plugin` to the Asterism headless CLI).
+
+## Releases
+
+Each `plugins/<name>` workspace versions independently. Keep its source version at `0.0.0` and use `"private": true` during development. To make a plugin eligible, remove `private` in a `feat(<name>): ...` commit. Include the `asterism-plugin` keyword for [marketplace registration](https://github.com/d3ara1n/asterism-marketplace). Publishing does not register a listing.
+
+Pushes to `main` and manual runs of **Publish** on `main` test and build the workspace and check the npm file selection before publication. Configure npm trusted publishing for `d3ara1n/asterism-plugins` and `publish.yml` for each public package. Publishing uses GitHub OIDC with provenance. GitHub needs permission to write tags.
+
+Use the plugin directory name as the commit scope. Comma-separated scopes target multiple plugins. `fix` raises patch, `feat` raises minor, and `!` or a `BREAKING CHANGE:` footer raises major. Other commits do not trigger publication. The highest impact since the last release wins once. A first release counts from the first public commit, starting at `0.0.0`. A first `feat` therefore yields `0.1.0`.
+
+With full history and tags, `node .github/scripts/auto-publish.mjs` previews the plan from committed history and public npm metadata. The npm `latest` version must agree with the highest stable `@asterism-plugins/<name>@<version>` tag. The workflow stamps the release version only for publication, then tags the source commit without writing back to `main`. If a tag push fails after publication, confirm the exact published source and restore its missing tag before rerunning.
 
 ## Local testing
 

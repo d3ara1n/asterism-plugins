@@ -1,6 +1,6 @@
 # Asterism Plugins
 
-This npm workspace contains official companion plugins for Asterism. The distribution workflow is clone → build locally → load manually in Asterism. Do not publish to npm or add publishing automation.
+This npm workspace contains official companion plugins for Asterism.
 
 ## Add or change a plugin
 
@@ -13,6 +13,12 @@ This npm workspace contains official companion plugins for Asterism. The distrib
 - Use the installed host and npm setup in [Local testing](README.md#local-testing). When changing the target host release, pin the public package versions from its release notes.
 - After changing plugin code or its manifest, run `npm run typecheck`, `npm test`, and `npm run build` from this repository's root. Keep generated `dist/` files out of Git.
 - For changes to loading or runtime behavior, verify the expected behavior in the compatible installed host. Report any unverified host behavior separately from build results.
+
+## Releases
+
+- Keep workspace versions at `0.0.0`. Set `private: true` for plugins not ready for publication. Follow [Releases](README.md#releases) for the public transition, release history and npm setup.
+- Pushes to `main` can publish. Scope commits by plugin directory (comma-separated for multiple targets). `feat` raises minor, `fix` raises patch, and `!` or `BREAKING CHANGE:` raises major. Other changes do not trigger a release.
+- Verify release changes with `node --test .github/scripts/auto-publish.test.mjs` and check packed files after building with `node .github/scripts/check-packages.mjs`.
 
 ## Git Commit
 

@@ -1,6 +1,17 @@
 {
   "name": "@asterism-plugins/harbor",
-  "version": "0.1.0",
+  "version": "0.0.0",
+  "private": true,
+  "author": "Chien Zhang",
+  "homepage": "https://github.com/d3ara1n/asterism-plugins/tree/main/plugins/harbor#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/d3ara1n/asterism-plugins.git",
+    "directory": "plugins/harbor"
+  },
+  "bugs": {
+    "url": "https://github.com/d3ara1n/asterism-plugins/issues"
+  },
   "type": "module",
   "description": "Run native Asterism evaluations with Harbor, export ATIF-v1.8 trajectories, compare runs, and prepare leaderboard submissions.",
   "files": ["dist", "README.md", "locales", "python"],

@@ -1,6 +1,27 @@
 {
   "name": "@asterism-plugins/apply-patch",
-  "version": "0.1.0",
+  "version": "0.0.0",
+  "keywords": [
+    "asterism-plugin",
+    "apply-patch",
+    "patch",
+    "diff",
+    "coding",
+    "directory"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "author": "Chien Zhang",
+  "homepage": "https://github.com/d3ara1n/asterism-plugins/tree/main/plugins/apply-patch#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/d3ara1n/asterism-plugins.git",
+    "directory": "plugins/apply-patch"
+  },
+  "bugs": {
+    "url": "https://github.com/d3ara1n/asterism-plugins/issues"
+  },
   "type": "module",
   "description": "Apply Codex-format text patches to a linked Asterism Directory.",
   "files": ["dist", "README.md", "locales"],

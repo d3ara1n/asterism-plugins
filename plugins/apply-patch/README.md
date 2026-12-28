@@ -2,9 +2,15 @@
 
 Apply Codex-format text patches to a linked Asterism Directory. This plugin exercises the SDK's **freeform resource tools**, including Directory selection, sequential write scheduling, and a tool view built only from the SDK renderer's shared controls. The view previews each file's hunks while the patch streams and replays the committed diffs from history. The patch parser and matcher are an independent implementation of the Codex patch format; pi-apply-patch is a behavioral reference, not a runtime dependency.
 
-## Try it locally
+## Installation
 
-Build the plugin as described in the [workspace README](../../README.md), add the `plugins/apply-patch` package directory in Asterism's plugin settings, and restart. Link a scratch Directory to an Agent. Inspect the Directory and confirm that `apply_patch` is listed as a freeform write tool. Run `resource_call_text` with the following input, replacing `<directory_id>` with the linked Directory's ID:
+In Asterism's plugin manager, choose npm installation, enter `@asterism-plugins/apply-patch`, review the resolved release and confirm. Restart Asterism to load the plugin.
+
+For local development, follow the [workspace build instructions](https://github.com/d3ara1n/asterism-plugins#local-testing) and load `plugins/apply-patch` instead of the npm package.
+
+## Verify the plugin
+
+Link a scratch Directory to an Agent. Inspect the Directory and confirm that `apply_patch` is listed as a freeform write tool. Run `resource_call_text` with the following input, replacing `<directory_id>` with the linked Directory's ID:
 
 ```text
 <directory_id> apply_patch
