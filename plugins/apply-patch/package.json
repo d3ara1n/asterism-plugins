@@ -12,7 +12,10 @@
   "publishConfig": {
     "access": "public"
   },
-  "author": "Chien Zhang",
+  "author": {
+    "name": "Dearain",
+    "url": "https://github.com/d3ara1n"
+  },
   "homepage": "https://github.com/d3ara1n/asterism-plugins/tree/main/plugins/apply-patch#readme",
   "repository": {
     "type": "git",
